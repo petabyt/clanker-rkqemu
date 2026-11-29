@@ -21,6 +21,7 @@ FIT_MARKERS = (b'Trying to boot from MMC1', b'Trying fit image at 0x4000 sector'
 ATF_MARKERS = (b'NOTICE:  BL31:', b'fwver: v1.04',
                b'BL31: Preparing for EL3 exit to normal world')
 ATF_EXIT = b'Exception return from AArch64 EL3 to AArch64 EL2 PC 0x200000'
+UBOOT_MARKER = b'\nRK3539_UBOOT_OK\r\n'
 FAILURE = re.compile(rb'^(?:ERR|err:|error|OTP ERR|unknown device)', re.MULTILINE)
 
 
@@ -36,13 +37,15 @@ def main():
     parser.add_argument('--spl', action='store_true', help='require the SPL board-init banner')
     parser.add_argument('--fit', action='store_true', help='require execution of the disk FIT probe')
     parser.add_argument('--atf', action='store_true', help='require BL31 to enter BL33 at EL2')
+    parser.add_argument('--uboot', action='store_true', help='run a command at the U-Boot prompt')
     args = parser.parse_args()
-    fit = args.fit or args.atf
+    atf = args.atf or args.uboot
+    fit = args.fit or atf
     spl = args.spl or fit
 
     with tempfile.TemporaryDirectory(prefix='rk3539-ddr-') as temp:
         log = Path(temp) / 'return.log'
-        output, trace = run_boot(args.qemu, args.image, spl, fit, log)
+        output, trace = run_boot(args.qemu, args.image, spl, fit, args.uboot, log)
     banner, done, returned = BANNER.search(output), DONE.search(output), RETURN.search(trace)
     failed = not banner or not done or not returned or int(returned[1], 16) != 0
     if spl:
@@ -52,9 +55,11 @@ def main():
     if fit and not failed:
         pos = output.find(SPL_MODEL) + len(SPL_MODEL)
         markers = FIT_MARKERS
-        if args.atf:
+        if atf:
             markers = markers[:-1] + ATF_MARKERS + markers[-1:]
             failed = ATF_EXIT not in trace
+        if args.uboot:
+            markers = markers[:-1] + (b'\nU-Boot ', b'DRAM:  1 GiB', b'=> ', UBOOT_MARKER)
         for marker in markers:
             start = output.find(marker, pos)
             if start < 0:
@@ -62,7 +67,7 @@ def main():
                 break
             pos = start + len(marker)
     diagnostics = output
-    if args.atf:
+    if atf:
         # Expected on this image: it contains no OP-TEE (BL32).
         diagnostics = diagnostics.replace(b'ERROR:   Error initializing runtime service opteed_fast', b'')
     if failed or FAILURE.search(diagnostics) or b'Taking exception' in trace:
@@ -81,8 +86,13 @@ def main():
             if any(marker.decode() in line for marker in
                    FIT_MARKERS[:-2] + FIT_MARKERS[-1:] + ATF_MARKERS[2:]):
                 print(line)
-    if args.atf:
+    if atf:
         print(ATF_EXIT.decode())
+    if args.uboot:
+        for line in output.decode(errors='replace').splitlines():
+            if ((line.startswith('U-Boot ') and not line.startswith('U-Boot SPL')) or
+                    line.startswith(('DRAM:', '=> ')) or line == 'RK3539_UBOOT_OK'):
+                print(line)
 
     with tempfile.TemporaryDirectory(prefix='rk3539-emmc-') as temp:
         blank = Path(temp) / 'blank.img'
@@ -95,13 +105,14 @@ def main():
                 b'no valid Rockchip v2 header' not in result.stdout):
             raise SystemExit(f'FAIL: blank eMMC was not rejected: {result.stdout!r}')
 
-    result = ('executed BL33 at EL2 via BL31' if args.atf else
+    result = ('ran a command in U-Boot' if args.uboot else
+              'executed BL33 at EL2 via BL31' if atf else
               'executed the FIT probe' if fit else
               'reached SPL board init' if spl else 'DDR blob returned success')
     print(f'PASS: RK3539 {result} from eMMC; blank eMMC rejected')
 
 
-def run_boot(qemu, image, spl, fit, log):
+def run_boot(qemu, image, spl, fit, uboot, log):
     # The SPL test stops at board init, not at the later MMC bring-up.
     mask = 'cpu,int,guest_errors' if fit or not spl else 'cpu'
     addrs = '0xffff0000+4,0x03d00000+4' if spl else '0xffff0000+4'
@@ -109,11 +120,13 @@ def run_boot(qemu, image, spl, fit, log):
         '-d', mask, '-dfilter', addrs, '-D', log]
     output = b''
     with subprocess.Popen(cmd,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stdin=subprocess.PIPE if uboot else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc, \
             selectors.DefaultSelector() as selector:
         selector.register(proc.stdout, selectors.EVENT_READ)
         deadline = time.monotonic() + 10
+        sent = False
         try:
             while (remaining := deadline - time.monotonic()) > 0:
                 if selector.select(min(remaining, 0.05)):
@@ -121,7 +134,13 @@ def run_boot(qemu, image, spl, fit, log):
                     if not chunk:
                         break
                     output += chunk
-                if fit and FIT_MARKERS[-1] in output:
+                if uboot and not sent and b'=> ' in output:
+                    proc.stdin.write(b'echo RK3539_UBOOT_OK\n')
+                    proc.stdin.flush()
+                    sent = True
+                if uboot and UBOOT_MARKER in output:
+                    break
+                if fit and not uboot and FIT_MARKERS[-1] in output:
                     break
                 if spl and not fit and SPL_MODEL in output:
                     break
