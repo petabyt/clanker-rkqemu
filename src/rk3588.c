@@ -659,6 +659,15 @@ static void rk3588_atf_reset(void *opaque)
     ARMCPU *cpu = ARM_CPU(first_cpu);
     CPUARMState *env;
 
+    if (rk3588_pmusram_remapped) {
+        rk3588_pmusram_remapped = false;
+        /* BL31 warm reset identifies the raw-image firmware path too. */
+        rk3588_atf_mode = true;
+        env = &cpu->env;
+        env->xregs[31] = RK3588_SRAM_BASE + RK3588_SRAM_SIZE;
+        cpu_set_pc(CPU(cpu), RK3588_SRAM1_BASE);
+        return;
+    }
     if (!rk3588_atf) {
         return;
     }
@@ -1557,6 +1566,7 @@ static void rk3588_init(MachineState *ms)
     rk3588_create_usb(gic);
     rk3588_create_display_devices(gic);
     rk3588_create_timer(gic);
+    sysbus_create_simple("rk3588-wdt", 0xfeaf0000, NULL);
     rk3588_create_dmacs(gic);
     rk3588_create_sdmmc(gic);
     rk3588_create_emmc(gic);

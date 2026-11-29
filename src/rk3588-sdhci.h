@@ -9,5 +9,7 @@
  * is a QEMU "emmc" device from -drive if=sd unit 1.
  */
 void rk3588_create_emmc(DeviceState *gic);
+void rk35xx_create_emmc(hwaddr base, DeviceState *gic, unsigned spi,
+                        BlockBackend *blk);
 
 #endif

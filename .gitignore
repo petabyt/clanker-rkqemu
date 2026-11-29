@@ -65,4 +65,4 @@ opi5-16gb-boot.txt
 /experiments/initramfs/initramfs.cpio.list
 /experiments/usb-poc
 /notes/FHS.md
-/futo-bootloader
+/futo-bootloader/build/

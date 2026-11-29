@@ -75,9 +75,7 @@
 #define RK3588_EMMC_SPI     205
 
 /* vendor area 1 = 0x500, DLL block = 0x800, DLL_STATUS0 = 0x840 */
-#define RK3588_EMMC_CQ_BASE    (RK3588_EMMC_BASE + 0x540)
 #define RK3588_EMMC_CQ_SIZE    0x60
-#define RK3588_EMMC_DLL_STATUS0 (RK3588_EMMC_BASE + 0x840)
 
 /*
  * Capabilities (SDHCI spec v3 field layout, hw/sd/sdhci-internal.h):
@@ -522,11 +520,11 @@ static const MemoryRegionOps rk3588_cq_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
-void rk3588_create_emmc(DeviceState *gic)
+void rk35xx_create_emmc(hwaddr base, DeviceState *gic, unsigned spi,
+                        BlockBackend *blk)
 {
     DeviceState *host = qdev_new(TYPE_RK3588_SDHCI);
     SysBusDevice *sbd = SYS_BUS_DEVICE(host);
-    DriveInfo *di;
     MemoryRegion *mr;
 
     /*
@@ -537,35 +535,37 @@ void rk3588_create_emmc(DeviceState *gic)
      * so wins the first 0x100 bytes over the page's RAM.
      */
     mr = g_new(MemoryRegion, 1);
-    memory_region_init_ram(mr, OBJECT(gic), "rk3588-emmc-page0",
+    memory_region_init_ram(mr, OBJECT(host), "rk3588-emmc-page0",
                            0x1000, &error_fatal);
-    memory_region_add_subregion(get_system_memory(), RK3588_EMMC_BASE, mr);
+    memory_region_add_subregion(get_system_memory(), base, mr);
     mr = g_new(MemoryRegion, 1);
-    memory_region_init_ram(mr, OBJECT(gic), "rk3588-emmc-vendor",
+    memory_region_init_ram(mr, OBJECT(host), "rk3588-emmc-vendor",
                            RK3588_EMMC_SIZE - 0x1000, &error_fatal);
     memory_region_add_subregion(get_system_memory(),
-                                RK3588_EMMC_BASE + 0x1000, mr);
+                                base + 0x1000, mr);
 
     qdev_prop_set_uint64(host, "capareg", RK3588_EMMC_CAPAREG);
     qdev_prop_set_uint8(host, "sd-spec-version", 3);
     qdev_prop_set_uint8(host, "uhs", UHS_I);
     sysbus_realize_and_unref(sbd, &error_fatal);
-    sysbus_mmio_map(sbd, 0, RK3588_EMMC_BASE);
-    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, RK3588_EMMC_SPI));
+    sysbus_mmio_map(sbd, 0, base);
+    if (gic) {
+        sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, spi));
+    }
 
     /* Vendor area pointer overlay (priority over the inner window). */
     mr = g_new(MemoryRegion, 1);
-    memory_region_init_io(mr, OBJECT(gic), &rk3588_emmc_vptr_ops, NULL,
+    memory_region_init_io(mr, OBJECT(host), &rk3588_emmc_vptr_ops, NULL,
                           "rk3588-emmc-vendor-ptr", 8);
     memory_region_add_subregion_overlap(get_system_memory(),
-                                        RK3588_EMMC_BASE + 0xe8, mr, 1);
+                                        base + 0xe8, mr, 1);
 
     /* DLL_STATUS0 overlay: answer "DLL locked" for the HS200/HS400 poll. */
     mr = g_new(MemoryRegion, 1);
-    memory_region_init_io(mr, OBJECT(gic), &rk3588_emmc_dll_status_ops, NULL,
+    memory_region_init_io(mr, OBJECT(host), &rk3588_emmc_dll_status_ops, NULL,
                           "rk3588-emmc-dll-status", 4);
     memory_region_add_subregion_overlap(get_system_memory(),
-                                        RK3588_EMMC_DLL_STATUS0, mr, 1);
+                                        base + 0x840, mr, 1);
 
     /* CQHCI engine (vendor area 2, overlaps EMMC_ATCTRL at +0x540). */
     {
@@ -574,19 +574,24 @@ void rk3588_create_emmc(DeviceState *gic)
         cq->host = SYSBUS_SDHCI(host);
         cq->lba_shift = -1;             /* probed on first doorbell */
         mr = g_new(MemoryRegion, 1);
-        memory_region_init_io(mr, OBJECT(gic), &rk3588_cq_ops, cq,
+        memory_region_init_io(mr, OBJECT(host), &rk3588_cq_ops, cq,
                               "rk3588-emmc-cqhci", RK3588_EMMC_CQ_SIZE);
         memory_region_add_subregion_overlap(get_system_memory(),
-                                            RK3588_EMMC_CQ_BASE, mr, 1);
+                                            base + 0x540, mr, 1);
     }
 
-    /* eMMC card from -drive if=sd unit 1. */
-    di = drive_get(IF_SD, 0, 1);
-    if (di) {
+    if (blk) {
         DeviceState *card = qdev_new(TYPE_EMMC);
-        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
-                                &error_fatal);
+        qdev_prop_set_drive_err(card, "drive", blk, &error_fatal);
         qdev_realize_and_unref(card, qdev_get_child_bus(host, "sd-bus"),
                                &error_fatal);
     }
+}
+
+void rk3588_create_emmc(DeviceState *gic)
+{
+    DriveInfo *di = drive_get(IF_SD, 0, 1);
+
+    rk35xx_create_emmc(RK3588_EMMC_BASE, gic, RK3588_EMMC_SPI,
+                       di ? blk_by_legacy_dinfo(di) : NULL);
 }

@@ -1,0 +1,26 @@
+/dts-v1/;
+
+/ {
+    description = "RK3539 eMMC test";
+    #address-cells = <1>;
+    images {
+        atf-1 {
+            description = "Standalone SPL handoff probe (not TF-A)";
+            data = /incbin/("rk3539-fit-probe.bin");
+            type = "firmware";
+            arch = "arm64";
+            os = "arm-trusted-firmware";
+            compression = "none";
+            load = <0x40000>;
+            entry = <0x40000>;
+            hash { algo = "sha256"; };
+        };
+    };
+    configurations {
+        default = "conf";
+        conf {
+            description = "QEMU RK3539 probe";
+            firmware = "atf-1";
+        };
+    };
+};

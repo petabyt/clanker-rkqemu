@@ -23,15 +23,15 @@ index 4445f16..3c86624 100644
      bool
      default y
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index bcc068d..6d63363 100644
+index bcc068d..4873e42 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -12,6 +12,8 @@ arm_common_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx.c', 'npcm7xx_b
  arm_common_ss.add(when: 'CONFIG_NPCM8XX', if_true: files('npcm8xx.c', 'npcm8xx_boards.c'))
  arm_common_ss.add(when: 'CONFIG_REALVIEW', if_true: files('realview.c'))
  arm_common_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
-+arm_common_ss.add(when: 'CONFIG_RK3588', if_true: files('rk3588/rk3528.c', 'rk3588/rk3568.c', 'rk3588/rk3588.c', 'rk3588/dw-apb-uart.c', 'rk3588/rk3588-stubs.c', 'rk3588/rk3588-display.c', 'rk3588/rk3588-dwmshc.c', 'rk3588/rk3588-crypto.c', 'rk3588/rk3588-ddr.c', 'rk3588/rk3588-vop2.c', 'rk3588/rk3588-hdmi.c', 'rk3588/rk3588-edp.c', 'rk3588/rk3588-edp.c', 'rk3588/rk3588-sdhci.c', 'rk3588/rk3588-timer.c', 'rk3588/rk3588-iommu.c', 'rk3588/rk3588-i2c.c', 'rk3588/rk3588-i2chid.c', 'rk3588/rk3588-spi.c', 'rk3588/rk3588-sfc.c'))
-+arm_common_ss.add(when: 'CONFIG_RK3588', if_true: files('rk3588/rk3588-vdec.c'))
++arm_common_ss.add(when: 'CONFIG_RK3588', if_true: files('rk3588/rk3528.c', 'rk3588/rk3568.c', 'rk3588/rk3588.c', 'rk3588/dw-apb-uart.c', 'rk3588/rk3588-stubs.c', 'rk3588/rk3588-display.c', 'rk3588/rk3588-dwmshc.c', 'rk3588/rk3588-crypto.c', 'rk3588/rk3588-ddr.c', 'rk3588/rk3588-vop2.c', 'rk3588/rk3588-hdmi.c', 'rk3588/rk3588-edp.c', 'rk3588/rk3588-edp.c', 'rk3588/rk3588-sdhci.c', 'rk3588/rk3588-timer.c', 'rk3588/rk3588-wdt.c', 'rk3588/rk3588-iommu.c', 'rk3588/rk3588-i2c.c', 'rk3588/rk3588-i2chid.c', 'rk3588/rk3588-spi.c', 'rk3588/rk3588-sfc.c'))
++arm_common_ss.add(when: 'CONFIG_RK3588', if_true: files('rk3588/rk3588-vdec.c', 'rk3588/rk3539.c'))
  arm_common_ss.add(when: 'CONFIG_STELLARIS', if_true: files('stellaris.c'))
  arm_common_ss.add(when: 'CONFIG_STM32VLDISCOVERY', if_true: files('stm32vldiscovery.c'))
  arm_common_ss.add(when: 'CONFIG_ZYNQ', if_true: files('xilinx_zynq.c'))
@@ -150,7 +150,7 @@ index 00c9449..6dfeedd 100644
       * PCI-facing part of the host bridge, not usable without the
       * host-facing part, which can't be device_add'ed, yet.
 diff --git a/hw/sd/sd.c b/hw/sd/sd.c
-index b1b3b12..1259c73 100644
+index b1b3b12..b4d5e2b 100644
 --- a/hw/sd/sd.c
 +++ b/hw/sd/sd.c
 @@ -162,6 +162,7 @@ struct SDState {
@@ -230,7 +230,7 @@ index b1b3b12..1259c73 100644
          [20] = {3,  sd_adtc, "WRITE_DAT_UNTIL_STOP", sd_cmd_unimplemented},
          [23] = {2,  sd_ac,   "SET_BLOCK_COUNT", sd_cmd_SET_BLOCK_COUNT},
          [24] = {4,  sd_adtc, "WRITE_SINGLE_BLOCK", sd_cmd_WRITE_SINGLE_BLOCK},
-@@ -3208,6 +3232,8 @@ static const Property sdmmc_common_properties[] = {
+@@ -3208,11 +3232,15 @@ static const Property sdmmc_common_properties[] = {
  };
  
  static const Property sd_properties[] = {
@@ -239,6 +239,13 @@ index b1b3b12..1259c73 100644
      DEFINE_PROP_UINT8("spec_version", SDState,
                        spec_version, SD_PHY_SPECv3_01_VERS),
  };
+ 
+ static const Property emmc_properties[] = {
++    /* Advertise the 2.7–3.6 V range on the initial CMD1 inquiry. */
++    DEFINE_PROP_UINT32("ocr-voltage", SDState, ocr_voltage, 0x00ff8000),
+     DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
+     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
+     DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
 diff --git a/hw/sd/sdhci-internal.h b/hw/sd/sdhci-internal.h
 index 2116995..2841f62 100644
 --- a/hw/sd/sdhci-internal.h

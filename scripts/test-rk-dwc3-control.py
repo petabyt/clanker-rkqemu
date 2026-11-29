@@ -6,7 +6,7 @@ import time
 
 qemu = sys.argv[1] if len(sys.argv) > 1 else "build/qemu/qemu-system-aarch64"
 proc = subprocess.Popen(
-    [qemu, "-M", "rk3588,sram-boot=on", "-bios", "futo-bootloader/rk/usb-poc/build/menu.bin",
+    [qemu, "-M", "rk3588,sram-boot=on", "-bios", "futo-bootloader/build/usb-poc/menu.bin",
      "-S", "-display", "none", "-serial", "none", "-monitor", "none",
      "-qtest", "stdio", "-qtest-log", "/dev/null",
      "-device", "rk3588-otg-gadget,bus=usb-a.0,port=1"],

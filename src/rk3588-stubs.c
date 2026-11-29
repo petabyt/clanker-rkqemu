@@ -58,6 +58,15 @@ typedef uint64_t (*RkStubReadHook2)(struct RkStub *s, uint32_t stored,
 
 /* Set by rk3588.c when -bios is a TF-A (BL31) ELF; see rk-stubs header. */
 bool rk3588_atf_mode;
+bool rk3588_pmusram_remapped;
+
+static void rk_stub_pmu0_sgrf_write(hwaddr off, uint64_t value)
+{
+    /* PMU0_SGRF_SOC_CON2: hiword-masked remap of the warm-reset vector. */
+    if (off == 8 && (value & 0x30000) == 0x30000) {
+        rk3588_pmusram_remapped = (value & 3) == 1;
+    }
+}
 bool rk3588_real_bootrom_mode;
 bool rk3588_vdec0_power;
 /* Virtual provisioned security markers; volatile across QEMU processes. */
@@ -1446,24 +1455,25 @@ static uint32_t rk_gpio1_pins = 0xffffffffu;   /* all inputs idle high */
 
 qemu_irq rk3588_touchpad_gic_line;          /* GIC SPI 278, set by machine */
 
-/*
- * The touchpad line is PULSED: assert on event, auto-release after 1 ms
- * of guest time.  Holding it until the guest reads (real-device style)
- * deadlocks on this model: the rockchip demux cascades in IRQ context,
- * the level line keeps re-firing the GIC (6M+ IRQ loops observed), and
- * the i2c-hid THREADED handler that would read (and deassert) never gets
- * scheduled.  The pulse lets the cascade run once, then the scheduler
- * runs the thread, which still finds the queued report/reset data (the
- * slave serves pending frames regardless of the line).
- */
-static QEMUTimer *tp_line_timer;
+/* The GPIO interrupt is level-sensitive and masked by the guest while its
+ * threaded handler reads the pending HID report. Only pin 30 is modelled. */
+static uint32_t tp_irq_enable;
+static uint32_t tp_irq_mask = 0xffff;
+
+static void tp_irq_update(void)
+{
+    if (rk3588_touchpad_gic_line) {
+        qemu_set_irq(rk3588_touchpad_gic_line,
+                     !(rk_gpio1_pins & (1u << 30)) &&
+                     (tp_irq_enable & (1u << 14)) &&
+                     !(tp_irq_mask & (1u << 14)));
+    }
+}
 
 static void tp_line_release(void *opaque)
 {
     rk_gpio1_pins |= 1u << 30;
-    if (rk3588_touchpad_gic_line) {
-        qemu_set_irq(rk3588_touchpad_gic_line, 0);
-    }
+    tp_irq_update();
 }
 
 void rk3588_touchpad_set_line(int level)
@@ -1473,15 +1483,7 @@ void rk3588_touchpad_set_line(int level)
         return;
     }
     rk_gpio1_pins &= ~(1u << 30);
-    if (rk3588_touchpad_gic_line) {
-        qemu_set_irq(rk3588_touchpad_gic_line, level);
-        if (!tp_line_timer) {
-            tp_line_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
-                                         tp_line_release, NULL);
-        }
-        timer_mod(tp_line_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000); /* 1ms */
-    }
+    tp_irq_update();
 }
 
 static uint64_t rk_stub_gpio1_read(uint32_t stored, hwaddr off)
@@ -1494,7 +1496,8 @@ static uint64_t rk_stub_gpio1_read(uint32_t stored, hwaddr off)
          * irq demux reads it to find active pins; without pending bits
          * it cascades nothing, never clears the touchpad line, and the
          * GIC re-fires forever (the IRQ storm seen in bring-up). */
-        return ~rk_gpio1_pins;
+        return (~rk_gpio1_pins) & (tp_irq_enable << 16) &
+               ~(tp_irq_mask << 16);
     }
     if (off == 0x78) {          /* v2 version id -> bank uses the v2 map */
         return 0x01000c2b;      /* GPIO_TYPE_V2 */
@@ -1755,6 +1758,15 @@ store_register:
     } else {
         *reg = value;
     }
+    if (s->read_hook == rk_stub_gpio1_read && size == 4) {
+        if (aoff == 0x14) {
+            tp_irq_enable = *reg;
+            tp_irq_update();
+        } else if (aoff == 0x1c) {
+            tp_irq_mask = *reg;
+            tp_irq_update();
+        }
+    }
 }
 
 static const MemoryRegionOps rk_stub_ops = {
@@ -1785,7 +1797,7 @@ static const MemoryRegionOps rk_stub_wide_ops = {
 
 static const RkStubBlock rk_stub_blocks[] = {
     /* GRF / SGRF / IOC family (all hiword-mask) */
-    MK_MASK("pmu0-sgrf",  0xfd580000),
+    MK_MASK("pmu0-sgrf",  0xfd580000, .write_hook = rk_stub_pmu0_sgrf_write),
     MK_MASK("pmu1-sgrf",  0xfd582000),
     /* sec GRF is two pages (fd586000 + fd587000, see bootrom fd587030) */
     /*
@@ -2169,7 +2181,6 @@ static const RkStubBlock rk_stub_blocks[] = {
     { .name = "i2s-tdm0", .base = 0xfddf0000, .size = 0x1000 },
     { .name = "i2s-tdm2", .base = 0xfe480000, .size = 0x1000 },
     { .name = "tsadc", .base = 0xfec00000, .size = 0x1000 },
-    { .name = "wdt", .base = 0xfeaf0000, .size = 0x100 },
     { .name = "dfi", .base = 0xfe060000, .size = 0x1000 },
     /*
      * QoS register files (qos@fdf3xxxx-fdf4xxxx / fdf6 / fdf7 / fdf8):

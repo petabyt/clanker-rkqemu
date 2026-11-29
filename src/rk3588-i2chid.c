@@ -104,6 +104,7 @@ bool rk_i2chid_read(unsigned int reg, uint8_t *buf, unsigned int len)
     if (tp_reset_pending) {
         /* length 0 == "reset completed" to i2c_hid_get_input */
         tp_reset_pending = false;
+        tp_line_update();
         return true;
     }
 
