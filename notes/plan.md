@@ -3411,3 +3411,72 @@ motion/clicks and the user's GTK cursor are not yet verified. Updated
 As explicitly requested, the repository's named Orange Pi 5 `.img` was
 replaced with a fresh archive extraction; the file and decompressed archive
 both SHA256 `c9f588bb5a9741e7acb3cc57fe5773b67cbaef5aa58afc11bc97127fdccb80ff`.
+
+## RK3539 eMMC: RK3538 DDR firmware return
+
+Exit: `make test-rk3539-emmc RK3538_DDR=/path/to/rk3538_ddr_1184MHz_v1.03.bin`.
+The raw image is the only firmware source. Both the local QEMU build and
+the rebuilt AppImage passed:
+
+```text
+ddrconf 9
+BW=32 Col=12 Bk=8 CS0 Row=14/13 CS=1 Size=1536MB
+change to: 1056MHz(final freq)
+out
+RK3539 BootROM return: x0=0
+PASS: RK3539 DDR blob returned success from eMMC; blank eMMC rejected
+```
+
+The full RK3539 run produced an empty `-d int,guest_errors` log. The RK3588
+Genbook AppImage smoke test self-exited rc=0 after `Turning off...`, with an
+empty guest-errors log. Training is synthetic; the blob reports 1536 MB
+despite QEMU backing only 1 GiB. Normalize the memory handoff before
+launching SPL. See [RK3539-EMMC.md](RK3539-EMMC.md).
+
+Follow-up exit: `make test-rk3539-spl RK3538_DDR=… RK3538_SPL=…`.
+The BootROM substitute now normalizes the checksummed DDR memory tag to
+one backed 1 GiB bank and launches unmodified vendor SPL from the same disk.
+GDB at `0x03d00000` confirmed bank size `0x40000000` and tag checksum
+`0x91d5640c`. Exit output:
+
+```text
+RK3539 BootROM return: x0=0
+U-Boot SPL board init
+Model: Rockchip RK3538 EVB board
+PASS: RK3539 reached SPL board init from eMMC; blank eMMC rejected
+```
+
+This is an SPL entry checkpoint, not an SPL storage boot. Next MMIO gap:
+VO-GRF write `0xfd170008`; the SPL DTB places eMMC at `0xfde10000`.
+
+SPL storage exit: `make test-rk3539-fit RK3538_DDR=… RK3538_SPL=…`.
+The RK3539 machine now reuses the DWCMSHC model at `0xfde10000` with its
+eMMC card on the same disk as the ID block. The card advertises its
+voltage range during CMD1; without it SPL failed at CMD2. The GPT `uboot`
+partition supplies the FIT. Local QEMU and rebuilt AppImage both passed:
+
+```text
+Trying to boot from MMC1
+Trying fit image at 0x4000 sector
+## Checking atf-1 0x00040000 ... sha256(1908932367...) + OK
+RK3539 FIT probe
+PASS: RK3539 executed the FIT probe from eMMC; blank eMMC rejected
+```
+
+Genbook still self-exits with an empty guest-errors log. A separate
+exploratory FIT with actual rkbin BL31 v1.04 reached the BL31 banner, but
+BL31 aborted writing `0xfd9b0050` before reaching BL33.
+
+TF-A exit: `make test-rk3539-atf RK3538_DDR=… RK3538_SPL=… RK3538_BL31=…`.
+After adding the timer/GRF/PMU windows, PMU SRAM, and GICv2, unmodified
+RK3538 BL31 v1.04 hands off to the BL33 UART probe at EL2. Observed:
+
+```text
+INFO:    BL31: Preparing for EL3 exit to normal world
+RK3539 FIT probe
+Exception return from AArch64 EL3 to AArch64 EL2 PC 0x200000
+PASS: RK3539 executed BL33 at EL2 via BL31 from eMMC; blank eMMC rejected
+```
+
+BL33 is a probe, not U-Boot proper. No OP-TEE or secondary cores are
+included in this test.
