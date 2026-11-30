@@ -12,6 +12,7 @@
 /* ddr-probe block, base 0xf7000000: MR port and training status polls. */
 uint64_t rk3588_ddr_probe_read(uint32_t stored, hwaddr off);
 void rk3588_ddr_probe_write(hwaddr off, uint64_t value);
+void rk3588_ddr_set_ram_size(uint64_t size);
 
 /* ddr-cfg2 block, base 0xfe0c0000: PHY poll bits and eye-scan results. */
 uint64_t rk3588_ddr_cfg2_read(uint32_t stored, hwaddr off);

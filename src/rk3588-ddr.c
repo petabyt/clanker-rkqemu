@@ -8,6 +8,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/units.h"
 #include "rk3588-ddr.h"
 
 /*
@@ -18,8 +19,9 @@
  * The TPL's device-identity check (ff00b8xx, decompile name) reads MR14
  * on channel 0 and requires 0x4d (LPDDR4) or 0x5d (LPDDR4X).
  * MR5 = 0xff is observed in logs ("Manufacturer ID:0xff", BOARD).
- * MR8 = 0x18 is a GUESS (density code 6; the exact code depends on the
- * board, so this is not a fixed truth).
+ * MR8 depends on the emulated capacity.  The density codes below make the
+ * v1.20 and v1.24 blobs report four 1/2/4 GiB channels respectively.
+ * Other capacities retain the historical 16 GiB identity (GUESS).
  */
 static bool ddr_state_fired;    /* +0x10014 read-count guess has fired */
 
@@ -27,11 +29,21 @@ static uint8_t ddr_mr_sel;      /* MR number of the pending command */
 static uint8_t ddr_mr_data;     /* data byte written at +0x84 */
 static uint8_t ddr_mr_store[256];
 static bool ddr_mr_init;
+static uint8_t ddr_mr8 = 0x18;
+
+void rk3588_ddr_set_ram_size(uint64_t size)
+{
+    switch (size) {
+    case 4 * GiB:  ddr_mr8 = 0x08; break;
+    case 8 * GiB:  ddr_mr8 = 0x10; break;
+    default:       ddr_mr8 = 0x18; break;
+    }
+}
 
 static void ddr_mr_defaults(void)
 {
     ddr_mr_store[5] = 0xff;     /* BOARD */
-    ddr_mr_store[8] = 0x18;     /* GUESS */
+    ddr_mr_store[8] = ddr_mr8;  /* GUESS: density depends on memory size */
     ddr_mr_store[14] = 0x5d;    /* required by the LPDDR4X identity check */
     ddr_mr_init = true;
 }

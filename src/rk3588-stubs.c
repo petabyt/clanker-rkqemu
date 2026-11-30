@@ -112,6 +112,7 @@ typedef struct RkStub {
     RkStubWriteHook write_hook;
     hwaddr plain_lo, plain_hi;
     uint32_t dwc3_event_pos;
+    uint8_t ddr_os_written;
     qemu_irq dwc3_irq;
     USBDevice *dwc3_gadget;
     USBPacket *dwc3_control_packet;
@@ -1204,11 +1205,14 @@ static uint64_t rk_stub_rng_read(uint32_t stored, hwaddr off)
  * 0x40000000 SEC stack!) unmapped after ArmConfigureMmu.  Set CS0_ROW_LO
  * (OsReg bits[7:6]) to 3 => row=16 => 1<<11 = 2048MB per bank, 4GB total;
  * MIN()'d with 0xF0000000 that covers all of QEMU's low RAM exactly.
- * Only reads are affected — nothing writes these offsets.
+ * This is a fallback only until firmware writes each register.  DDR TPL
+ * writes its actual geometry here as plain 32-bit OS_REG words; corrupting
+ * those words makes U-Boot's rockchip_sdram_size() misreport memory.
  */
-static uint64_t rk_stub_grf_boot_read(uint32_t stored, hwaddr off)
+static uint64_t rk_stub_grf_boot_read(RkStub *s, uint32_t stored, hwaddr off)
 {
-    if (off == 0x208 || off == 0x210) {
+    if ((off == 0x208 || off == 0x210) &&
+        !(s->ddr_os_written & (1u << ((off - 0x200) / 4)))) {
         stored |= 0xc0;        /* SYS_REG2: CS0_ROW_LO = 3 => 16 rows */
     }
     return stored;
@@ -1736,6 +1740,10 @@ static void rk_stub_write(void *opaque, hwaddr offset, uint64_t value,
     }
 
 store_register:
+    if (s->read_hook2 == rk_stub_grf_boot_read &&
+        aoff >= 0x200 && aoff < 0x220) {
+        s->ddr_os_written |= 1u << ((aoff - 0x200) / 4);
+    }
     if (s->track_engine) {
         hwaddr r = aoff & 0xfff;
 
@@ -1807,14 +1815,18 @@ static const RkStubBlock rk_stub_blocks[] = {
      * zeroes x20-x23 and loses the BL31 params pointer. Reset value is 1
      * and the save path's hiword write clears it, as on the part.
      */
+    /* v1.24 writes an unmasked interleave descriptor at +0x300 and uses
+     * its bit 0 to choose the DDR_MEM ATAG bank layout. */
     { .name = "grf-sec", .base = 0xfd586000, .size = 0x2000, .hiword = true,
       .reset_off = 0x1010, .reset_val = 0x10,
-      .read_hook = rk_stub_secure_grf_read },
+      .read_hook = rk_stub_secure_grf_read, .plain_lo = 0x300,
+      .plain_hi = 0x304 },
     /* PMU0_GRF: OS_REG8..11 (0x80-0x8f) are plain RW (TRM ch.6); the TPL
        writes the 0xef08a53c magic to 0x80 and reads it back. */
     MK_MASK("grf-usb",    0xfd588000),
-    MK_MASK("grf-boot",   0xfd58a000, .read_hook = rk_stub_grf_boot_read,
-      .write_hook = rk_stub_poweroff_write),
+    MK_MASK("grf-boot",   0xfd58a000, .read_hook2 = rk_stub_grf_boot_read,
+      .write_hook = rk_stub_poweroff_write, .plain_lo = 0x200,
+      .plain_hi = 0x220),
     MK_MASK("sys-grf",    0xfd58c000, .read_hook = rk_stub_sysgrf_read),
     /* Cluster GRFs: BL31 SCMI clk set_rate writes pvtPLL CON regs and
        get_rate reads pvtPLL STATUS (rk3588_clk.c) */
@@ -2182,7 +2194,8 @@ static const RkStubBlock rk_stub_blocks[] = {
     { .name = "i2s-tdm0", .base = 0xfddf0000, .size = 0x1000 },
     { .name = "i2s-tdm2", .base = 0xfe480000, .size = 0x1000 },
     { .name = "tsadc", .base = 0xfec00000, .size = 0x1000 },
-    { .name = "dfi", .base = 0xfe060000, .size = 0x1000 },
+    /* RK3588 DFI has per-channel register banks throughout a 64 KiB window. */
+    { .name = "dfi", .base = 0xfe060000, .size = 0x10000 },
     /*
      * QoS register files (qos@fdf3xxxx-fdf4xxxx / fdf6 / fdf7 / fdf8):
      * rockchip-pm-domain save/restore_qos() reads PRI/MODE/BW/SAT/EXT

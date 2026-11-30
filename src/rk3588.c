@@ -46,6 +46,7 @@
 #include "rk3588-dwmshc.h"
 #include "rk3588-timer.h"
 #include "rk3588-stubs.h"
+#include "rk3588-ddr.h"
 #include "rk3588-display.h"
 #include "rk3588-hdmi.h"
 #include "rk3588-edp.h"
@@ -1422,6 +1423,8 @@ static void rk3588_init(MachineState *ms)
     DeviceState *gic;
     int i;
 
+    rk3588_ddr_set_ram_size(ms->ram_size);
+
     if (rk3588_bootrom && (ms->firmware || ms->kernel_filename || ms->dtb ||
                            rk3588_sram_boot || rk3588_maskrom_test)) {
         error_report("rk3588: bootrom excludes -bios, -kernel, -dtb, "
@@ -1440,6 +1443,29 @@ static void rk3588_init(MachineState *ms)
         memory_region_init_alias(high_ram, OBJECT(ms), "rk3588.ram-high",
                                  ms->ram, low_size, ms->ram_size - low_size);
         memory_region_add_subregion(sysmem, RK3588_RAM_ABOVE_4G, high_ram);
+    }
+
+    /*
+     * The vendor DDR TPL's interleaved DDR_MEM layout relocates the 256 MiB
+     * hidden by the low peripheral aperture to [ram_size + 0xf0000000,
+     * ram_size + 0x100000000).  Keep the existing linear high-RAM mapping
+     * for firmware that does not consume that tag, and give this window an
+     * alias of the last 256 MiB of the same RAM backing.  It must not alias
+     * the low-RAM channel-training windows below.
+     *
+     * The four-channel density model currently covers 4, 8 and 16 GiB.
+     */
+    if (ms->ram_size == 4 * GiB || ms->ram_size == 8 * GiB ||
+        ms->ram_size == 16 * GiB) {
+        MemoryRegion *remap = g_new(MemoryRegion, 1);
+        uint64_t remap_size = 4 * GiB - RK3588_RAM_BELOW_DEVICES;
+
+        memory_region_init_alias(remap, OBJECT(ms), "rk3588.ram-remap",
+                                 ms->ram, ms->ram_size - remap_size,
+                                 remap_size);
+        memory_region_add_subregion(sysmem,
+                                    ms->ram_size + RK3588_RAM_BELOW_DEVICES,
+                                    remap);
     }
 
     /*
