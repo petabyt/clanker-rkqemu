@@ -33,7 +33,12 @@ APPIMG_ICON   := packaging/rk3588-qemu.png
 .PHONY: all qemu rk appimage run-rk-menu test-rk-menu test-rk-dwc3 run-sd trace-sd regress sd-own-bl31 sd-v116 run-v116 \
 	run-linux run-linux-edp linux-initramfs linux-dtb all-dtb clean distclean help \
 	run-opi5-raw test-boot-devices test-pcie-config test-pcie-gpu test-rk3528-uboot test-rk3528-ddr test-rk3568-uboot \
-	test-rk3568-ddr build-rk3568-sd test-rk3568-sd build-rk3528-sd test-rk3528-sd
+	test-rk3568-ddr build-rk3568-sd test-rk3568-sd build-rk3528-sd test-rk3528-sd \
+	build-rk3539-emmc test-rk3539-emmc build-rk3539-spl test-rk3539-spl test-rk3539-fit test-rk3539-atf \
+	build-rk3539-uboot test-rk3539-uboot build-rk3539-linux test-rk3539-linux \
+	build-rk3539-bsp-kernel build-rk3539-evb test-rk3539-evb \
+	build-rk3539-rootfs-uboot build-rk3539-rootfs test-rk3539-rootfs test-rk3539-hdmi-detect \
+	test-rk3539-hdmi
 
 all: qemu rk
 
@@ -121,6 +126,125 @@ build-rk3568-sd:
 
 test-rk3568-sd: qemu build-rk3568-sd
 	python3 scripts/test-rk3568-sd.py
+
+RK3539_MKIMAGE ?= experiments/u-boot/tools/mkimage
+build-rk3539-emmc:
+	python3 scripts/build-rk3539-emmc.py --mkimage "$(RK3539_MKIMAGE)" "$(RK3538_DDR)"
+
+test-rk3539-emmc: qemu build-rk3539-emmc
+	python3 scripts/test-rk3539-emmc.py --qemu $(QEMU_BIN)
+
+build-rk3539-spl:
+	python3 scripts/build-rk3539-emmc.py --mkimage "$(RK3539_MKIMAGE)" \
+		--spl "$(RK3538_SPL)" --output build/rk3539/emmc-spl.img "$(RK3538_DDR)"
+
+test-rk3539-spl: qemu build-rk3539-spl
+	python3 scripts/test-rk3539-emmc.py --qemu $(QEMU_BIN) \
+		--spl --image build/rk3539/emmc-spl.img
+
+build/rk3539/rk3539-fit-probe.bin: scripts/rk3539-fit-probe.S
+	mkdir -p build/rk3539
+	$${CROSS_COMPILE:-aarch64-linux-gnu-}as -o build/rk3539/rk3539-fit-probe.o scripts/rk3539-fit-probe.S
+	$${CROSS_COMPILE:-aarch64-linux-gnu-}objcopy -O binary build/rk3539/rk3539-fit-probe.o $@
+
+test-rk3539-fit: qemu build/rk3539/rk3539-fit-probe.bin
+	cp scripts/rk3539-fit-probe.its build/rk3539/
+	SOURCE_DATE_EPOCH=0 "$(RK3539_MKIMAGE)" -f build/rk3539/rk3539-fit-probe.its -E -B 0x200 build/rk3539/probe.itb
+	python3 scripts/build-rk3539-emmc.py --mkimage "$(RK3539_MKIMAGE)" \
+		--spl "$(RK3538_SPL)" --fit build/rk3539/probe.itb --output build/rk3539/emmc-fit.img "$(RK3538_DDR)"
+	python3 scripts/test-rk3539-emmc.py --qemu $(QEMU_BIN) --fit --image build/rk3539/emmc-fit.img
+
+test-rk3539-atf: qemu build/rk3539/rk3539-fit-probe.bin
+	python3 scripts/build-rk3539-atf-fit.py --mkimage "$(RK3539_MKIMAGE)" \
+		--spl "$(RK3538_SPL)" --bl31 "$(RK3538_BL31)" \
+		--bl33 build/rk3539/rk3539-fit-probe.bin --output build/rk3539/atf.itb
+	python3 scripts/build-rk3539-emmc.py --mkimage "$(RK3539_MKIMAGE)" \
+		--spl "$(RK3538_SPL)" --fit build/rk3539/atf.itb --output build/rk3539/emmc-atf.img "$(RK3538_DDR)"
+	python3 scripts/test-rk3539-emmc.py --qemu $(QEMU_BIN) --atf --image build/rk3539/emmc-atf.img
+
+build-rk3539-uboot:
+	sh scripts/build-rk3539-uboot.sh
+	python3 scripts/build-rk3539-atf-fit.py --mkimage "$(RK3539_MKIMAGE)" \
+		--spl "$(RK3538_SPL)" --bl31 "$(RK3538_BL31)" \
+		--bl33 build/rk3539/u-boot.bin --dtb build/rk3539/rk3539.dtb --output build/rk3539/u-boot.itb
+	python3 scripts/build-rk3539-emmc.py --mkimage "$(RK3539_MKIMAGE)" \
+		--spl "$(RK3538_SPL)" --fit build/rk3539/u-boot.itb --output build/rk3539/emmc-uboot.img "$(RK3538_DDR)"
+
+test-rk3539-uboot: qemu build-rk3539-uboot
+	python3 scripts/test-rk3539-emmc.py --qemu $(QEMU_BIN) --uboot --image build/rk3539/emmc-uboot.img
+
+RK3539_KERNEL ?= linux/linux-7.2.9/arch/arm64/boot/Image
+RK3539_INITRAMFS ?= experiments/initramfs/initramfs.cpio.gz
+build-rk3539-linux: build-rk3539-uboot
+	python3 scripts/build-rk3539-linux-fit.py --mkimage "$(RK3539_MKIMAGE)" \
+		--kernel "$(RK3539_KERNEL)" --initramfs "$(RK3539_INITRAMFS)" \
+		--dtb build/rk3539/rk3539.dtb --output build/rk3539/linux.itb
+	python3 scripts/build-rk3539-emmc.py --mkimage "$(RK3539_MKIMAGE)" \
+		--spl "$(RK3538_SPL)" --fit build/rk3539/u-boot.itb --linux-fit build/rk3539/linux.itb \
+		--output build/rk3539/emmc-linux.img "$(RK3538_DDR)"
+
+test-rk3539-linux: qemu build-rk3539-linux
+	python3 scripts/test-rk3539-emmc.py --qemu $(QEMU_BIN) --linux --image build/rk3539/emmc-linux.img
+
+RK3539_BSP_SRC ?= linux/rockchip-linux
+RK3539_BSP_OUT ?= $(abspath build/rk3539/bsp)
+RK3539_EVB_DTB ?= $(RK3539_BSP_OUT)/arch/arm64/boot/dts/rockchip/rk3539-evb1-ddr4-v10.dtb
+build-rk3539-bsp-kernel:
+	mkdir -p "$(RK3539_BSP_OUT)"
+	$(MAKE) -C "$(RK3539_BSP_SRC)" O="$(RK3539_BSP_OUT)" ARCH=arm64 \
+		CROSS_COMPILE="$${CROSS_COMPILE:-aarch64-linux-gnu-}" rockchip_linux_defconfig
+	$(MAKE) -C "$(RK3539_BSP_SRC)" O="$(RK3539_BSP_OUT)" ARCH=arm64 \
+		CROSS_COMPILE="$${CROSS_COMPILE:-aarch64-linux-gnu-}" Image rockchip/rk3539-evb1-ddr4-v10.dtb
+
+build-rk3539-evb: build-rk3539-uboot build-rk3539-bsp-kernel
+	python3 scripts/build-rk3539-linux-fit.py --mkimage "$(RK3539_MKIMAGE)" \
+		--kernel "$(RK3539_BSP_OUT)/arch/arm64/boot/Image" --initramfs "$(RK3539_INITRAMFS)" \
+		--dtb "$(RK3539_EVB_DTB)" --output build/rk3539/evb.itb
+	python3 scripts/build-rk3539-emmc.py --mkimage "$(RK3539_MKIMAGE)" \
+		--spl "$(RK3538_SPL)" --fit build/rk3539/u-boot.itb --linux-fit build/rk3539/evb.itb \
+		--output build/rk3539/emmc-evb.img "$(RK3538_DDR)"
+
+test-rk3539-evb: qemu build-rk3539-evb
+	python3 scripts/test-rk3539-emmc.py --qemu $(QEMU_BIN) --linux --image build/rk3539/emmc-evb.img \
+		--expect-machine 'Rockchip RK3539 EVB1 DDR4 V10 Board' \
+		--linux-console 'console=ttyFIQ0,1500000 earlycon=uart8250,mmio32,0xfdc50000 maxcpus=1 cpuidle.off=1'
+
+RK3539_BUSYBOX ?= experiments/initramfs/rootfs/bin/busybox
+build-rk3539-rootfs-uboot:
+	sh scripts/build-rk3539-uboot.sh --rootfs
+
+build-rk3539-rootfs: build-rk3539-rootfs-uboot build-rk3539-bsp-kernel
+	sh scripts/build-rk3539-rootfs.sh "$(RK3539_BUSYBOX)" build/rk3539/rootfs/root.ext4
+	python3 scripts/build-rk3539-atf-fit.py --mkimage "$(RK3539_MKIMAGE)" \
+		--spl "$(RK3538_SPL)" --bl31 "$(RK3538_BL31)" \
+		--bl33 build/rk3539/rootfs/u-boot.bin --dtb build/rk3539/rootfs/rk3539.dtb \
+		--output build/rk3539/rootfs/u-boot.itb
+	python3 scripts/build-rk3539-linux-fit.py --mkimage "$(RK3539_MKIMAGE)" \
+		--kernel "$(RK3539_BSP_OUT)/arch/arm64/boot/Image" --dtb "$(RK3539_EVB_DTB)" \
+		--output build/rk3539/rootfs/linux.itb
+	python3 scripts/build-rk3539-emmc.py --mkimage "$(RK3539_MKIMAGE)" \
+		--spl "$(RK3538_SPL)" --fit build/rk3539/rootfs/u-boot.itb \
+		--linux-fit build/rk3539/rootfs/linux.itb --rootfs build/rk3539/rootfs/root.ext4 \
+		--output build/rk3539/emmc-rootfs.img "$(RK3538_DDR)"
+
+test-rk3539-rootfs: qemu build-rk3539-rootfs
+	python3 scripts/test-rk3539-rootfs.py --qemu $(QEMU_BIN)
+
+test-rk3539-hdmi-detect: qemu build-rk3539-rootfs
+	python3 scripts/test-rk3539-rootfs.py --qemu $(QEMU_BIN) --hdmi-detect
+
+RK3539_KMS_CFLAGS ?= -I/usr/include/libdrm
+build/rk3539/kms: scripts/rk3539-kms.c
+	mkdir -p $(@D)
+	$${CROSS_COMPILE:-aarch64-linux-gnu-}gcc $(RK3539_KMS_CFLAGS) -O2 -Wall -Wextra -static -o $@ $<
+
+build/rk3539/kms-xbgr: scripts/rk3539-kms.c
+	mkdir -p $(@D)
+	$${CROSS_COMPILE:-aarch64-linux-gnu-}gcc $(RK3539_KMS_CFLAGS) -DRK3539_KMS_XBGR -O2 -Wall -Wextra -static -o $@ $<
+
+test-rk3539-hdmi: qemu build-rk3539-rootfs build/rk3539/kms build/rk3539/kms-xbgr
+	python3 scripts/test-rk3539-vop.py --qemu $(QEMU_BIN) --probe build/rk3539/kms
+	python3 scripts/test-rk3539-vop.py --qemu $(QEMU_BIN) --probe build/rk3539/kms-xbgr
 
 test-pcie-config: qemu
 	python3 scripts/test-rk-pcie-its.py --qemu $(QEMU_BIN)

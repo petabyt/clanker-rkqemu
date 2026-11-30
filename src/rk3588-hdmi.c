@@ -34,6 +34,7 @@
 #define I2CM_SLVADDR_MASK  0x7f
 #define I2CM_ADDR_SHIFT    12          /* bits [19:12]: 8-bit DDC offset */
 #define I2CM_ADDR_MASK     0xff
+#define I2CM_NBYTES_SHIFT  20          /* bits [23:20]: byte count minus one */
 #define I2CM_WR_MASK       0x1e        /* bits [4:1]: command field */
 #define I2CM_CMD_WRITE      0x2        /* FM_WRITE  */
 #define I2CM_CMD_READ       0x4        /* FM_READ   */
@@ -119,7 +120,7 @@ static void rk_hdmi_i2c_xfer(struct RkHdmiState *s, uint32_t ctl)
     unsigned int slave = (ctl >> I2CM_SLVADDR_SHIFT) & I2CM_SLVADDR_MASK;
     unsigned int offset = (ctl >> I2CM_ADDR_SHIFT) & I2CM_ADDR_MASK;
     unsigned int cmd = ctl & I2CM_WR_MASK;
-    unsigned int segment;
+    unsigned int count = ((ctl >> I2CM_NBYTES_SHIFT) & 0xf) + 1;
 
     if (slave != DDC_ADDR) {
         /* real hardware reports the NACK and still completes */
@@ -131,14 +132,16 @@ static void rk_hdmi_i2c_xfer(struct RkHdmiState *s, uint32_t ctl)
     case I2CM_CMD_WRITE:
         /* Word-offset write: the register address is in I2CM_ADDR. */
         break;
+    case I2CM_CMD_EXT_READ:
+        offset += ((s->regs[I2CM_SEG_CONTROL1 / 4] >> 7) & 0x7f) * 256;
+        /* fall through */
     case I2CM_CMD_READ:
     case I2CM_CMD_SHORT_READ:
-        s->regs[I2CM_RDDATA_0_3 / 4] = rk_hdmi_edid_byte(offset);
-        break;
-    case I2CM_CMD_EXT_READ:
-        segment = (s->regs[I2CM_SEG_CONTROL1 / 4] >> 7) & 0x7f;
-        s->regs[I2CM_RDDATA_0_3 / 4] =
-            rk_hdmi_edid_byte(segment * 256 + offset);
+        memset(&s->regs[I2CM_RDDATA_0_3 / 4], 0, 16);
+        for (unsigned int i = 0; i < count; i++) {
+            s->regs[I2CM_RDDATA_0_3 / 4 + i / 4] |=
+                (uint32_t)rk_hdmi_edid_byte(offset + i) << (8 * (i % 4));
+        }
         break;
     default:
         s->i2c_status |= (1 << 2) | (1 << 0);

@@ -25,6 +25,7 @@
 #include "qemu/osdep.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "qemu/timer.h"
 #include "qemu/module.h"
 #include "rk3588-vop2.h"
@@ -36,6 +37,16 @@
 
 /* VERSION_INFO */
 #define VOP2_VERSION_RK3588   0x40176786
+#define VOP2_VERSION_RK3538   0x50309328
+#define RK3538_VP0_INTR       0xcc0
+#define RK3538_VP0_CFG_DONE   0xcfc
+#define RK3538_WIN_CFG_DONE   0x19fc
+#define RK3538_ESMART0_CTRL   0x1810
+#define RK3538_ESMART0_MST    0x1814
+#define RK3538_ESMART0_VIR    0x181c
+#define RK3538_ESMART0_ACT    0x1820
+#define RK3538_ESMART0_DSP    0x1824
+#define RK3538_ESMART0_POS    0x1828
 
 /* REG_CFG_DONE (0x000) */
 #define CFG_DONE_GLB_EN       (1 << 15)
@@ -49,6 +60,7 @@
 
 #define VP_DSP_CTRL_STANDBY   (1 << 31)
 #define VP_INT_FS_FIELD       (1 << 5)
+#define VP_INT_DSP_HOLD       (1 << 6)
 
 #define VOP2_FRAME_NS         16666667   /* ~60 Hz */
 
@@ -63,7 +75,17 @@ struct RkVop2State {
     uint32_t int_en[VOP2_NR_VPS];
     uint32_t int_status[VOP2_NR_VPS];
     int irq_level;
+    bool rk3538;
+    uint32_t scanout[7];
 };
+
+static int rk_vop2_irq_offset(RkVop2State *s, hwaddr offset)
+{
+    unsigned base = s->rk3538 ? RK3538_VP0_INTR : 0xa0;
+    unsigned count = s->rk3538 ? 1 : VOP2_NR_VPS;
+
+    return offset >= base && offset < base + count * 0x10 ? offset - base : -1;
+}
 
 static void rk_vop2_update_irq(struct RkVop2State *s)
 {
@@ -93,6 +115,18 @@ static void rk_vop2_frame_tick(void *opaque)
      * whose FS_FIELD enable is set and whose CRTC left standby.
      */
     s->regs[0] &= ~CFG_DONE_VP_MASK;
+    if (s->rk3538) {
+        if ((s->regs[RK3538_VP0_CFG_DONE / 4] & 1) ||
+            (s->regs[RK3538_WIN_CFG_DONE / 4] & 1) || (s->regs[0] & 0x10)) {
+            memcpy(s->scanout, &s->regs[RK3538_ESMART0_CTRL / 4],
+                   sizeof(s->scanout));
+        }
+        s->regs[0] &= ~(1 << 4);
+        s->regs[RK3538_VP0_CFG_DONE / 4] &= ~1u;
+        for (unsigned i = 0; i < 3; i++) {
+            s->regs[(RK3538_WIN_CFG_DONE + i * 0x200) / 4] &= ~1u;
+        }
+    }
     for (vp = 0; vp < VOP2_NR_VPS; vp++) {
         if (s->int_en[vp] & VP_INT_FS_FIELD &&
             !(s->regs[VOP2_VP_CTRL(vp) / 4] & VP_DSP_CTRL_STANDBY)) {
@@ -117,20 +151,42 @@ static void rk_vop2_frame_tick(void *opaque)
               VOP2_FRAME_NS);
 }
 
+bool rk3538_vop_scanout(RkVop2State *s, uint32_t *addr, uint32_t *pitch,
+                        uint32_t *width, uint32_t *height, bool *rb_swap)
+{
+    uint32_t ctl = s->scanout[0];
+    uint32_t act = s->scanout[(RK3538_ESMART0_ACT - RK3538_ESMART0_CTRL) / 4];
+    uint32_t dsp = s->scanout[(RK3538_ESMART0_DSP - RK3538_ESMART0_CTRL) / 4];
+    uint32_t pos = s->scanout[(RK3538_ESMART0_POS - RK3538_ESMART0_CTRL) / 4];
+
+    /* ESmart0, linear 32-bit RGB, unscaled, starting at (0, 0). */
+    if ((s->regs[VOP2_VP_CTRL(0) / 4] & VP_DSP_CTRL_STANDBY) ||
+        !(ctl & 1) || (ctl & 0x3e) || act != dsp || pos) {
+        return false;
+    }
+    *addr = s->scanout[(RK3538_ESMART0_MST - RK3538_ESMART0_CTRL) / 4];
+    *pitch = 4 * (s->scanout[(RK3538_ESMART0_VIR - RK3538_ESMART0_CTRL) / 4] & 0xffff);
+    *width = (act & 0x1fff) + 1;
+    *height = ((act >> 16) & 0x1fff) + 1;
+    *rb_swap = !!(ctl & (1 << 14));
+    return true;
+}
+
 static uint64_t rk_vop2_read(void *opaque, hwaddr offset, unsigned size)
 {
     struct RkVop2State *s = opaque;
+    int irq_off = rk_vop2_irq_offset(s, offset);
 
     if (offset >= VOP2_REG_WINDOW || (offset & 3)) {
         return 0;
     }
     if (offset == 0x004) {
-        return VOP2_VERSION_RK3588;
+        return s->rk3538 ? VOP2_VERSION_RK3538 : VOP2_VERSION_RK3588;
     }
-    if (offset >= 0x00a0 && offset < 0x00e0) {
-        int vp = (offset - 0x00a0) / 0x10;
+    if (irq_off >= 0) {
+        int vp = irq_off / 0x10;
 
-        switch ((offset - 0x00a0) % 0x10) {
+        switch (irq_off % 0x10) {
         case 0x0:                        /* INT_EN */
             return s->int_en[vp];
         case 0x8:                        /* INT_STATUS */
@@ -146,6 +202,7 @@ static void rk_vop2_write(void *opaque, hwaddr offset, uint64_t value,
                           unsigned size)
 {
     struct RkVop2State *s = opaque;
+    int irq_off = rk_vop2_irq_offset(s, offset);
 
     if (offset >= VOP2_REG_WINDOW || (offset & 3)) {
         return;
@@ -153,7 +210,7 @@ static void rk_vop2_write(void *opaque, hwaddr offset, uint64_t value,
 
     if (offset == 0x000) {
         /* write-mask over the per-VP done bits, bit15 global */
-        uint32_t mask = (value >> 16) & CFG_DONE_VP_MASK;
+        uint32_t mask = (value >> 16) & (s->rk3538 ? 0x10 : CFG_DONE_VP_MASK);
 
         s->regs[0] = (s->regs[0] & ~mask) | (value & mask);
         if (value & CFG_DONE_GLB_EN) {
@@ -161,11 +218,19 @@ static void rk_vop2_write(void *opaque, hwaddr offset, uint64_t value,
         }
         return;
     }
-    if (offset >= 0x00a0 && offset < 0x00e0) {
-        int vp = (offset - 0x00a0) / 0x10;
+    if (s->rk3538 && (offset == RK3538_VP0_CFG_DONE ||
+                      offset == RK3538_WIN_CFG_DONE ||
+                      offset == RK3538_WIN_CFG_DONE + 0x200 ||
+                      offset == RK3538_WIN_CFG_DONE + 0x400)) {
+        uint32_t mask = (value >> 16) & 1;
+        s->regs[offset / 4] = (s->regs[offset / 4] & ~mask) | (value & mask);
+        return;
+    }
+    if (irq_off >= 0) {
+        int vp = irq_off / 0x10;
         uint32_t mask = value >> 16;
 
-        switch ((offset - 0x00a0) % 0x10) {
+        switch (irq_off % 0x10) {
         case 0x0:                        /* INT_EN: write-mask */
             s->int_en[vp] = (s->int_en[vp] & ~mask) | (value & mask);
             if (getenv("RK3588_VOP_DEBUG")) {
@@ -190,6 +255,12 @@ static void rk_vop2_write(void *opaque, hwaddr offset, uint64_t value,
         fprintf(stderr, "VOPDBG: vp0 DSP_CTRL <- %08x (standby=%d)\n",
                 (uint32_t)value, !!(value & VP_DSP_CTRL_STANDBY));
     }
+    if (s->rk3538 && offset == VOP2_VP_CTRL(0) &&
+        (value & VP_DSP_CTRL_STANDBY) &&
+        !(s->regs[offset / 4] & VP_DSP_CTRL_STANDBY)) {
+        s->int_status[0] |= VP_INT_DSP_HOLD;
+        rk_vop2_update_irq(s);
+    }
     s->regs[offset / 4] = value;
 }
 
@@ -199,7 +270,7 @@ static const MemoryRegionOps rk_vop2_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = {
         .min_access_size = 4,
-        .max_access_size = 4,
+        .max_access_size = 8, /* BSP snapshots the registers with memcpy. */
     },
     .impl = {
         .min_access_size = 4,
@@ -212,6 +283,10 @@ static void rk_vop2_reset_hold(Object *obj, ResetType type)
     struct RkVop2State *s = RK3588_VOP2(obj);
 
     memset(s->regs, 0, sizeof(s->regs));
+    if (s->rk3538) {
+        memset(s->scanout, 0, sizeof(s->scanout));
+        s->regs[VOP2_VP_CTRL(0) / 4] = VP_DSP_CTRL_STANDBY;
+    }
     memset(s->int_en, 0, sizeof(s->int_en));
     memset(s->int_status, 0, sizeof(s->int_status));
     rk_vop2_update_irq(s);
@@ -233,12 +308,17 @@ static void rk_vop2_realize(DeviceState *dev, Error **errp)
               VOP2_FRAME_NS);
 }
 
+static const Property rk_vop2_properties[] = {
+    DEFINE_PROP_BOOL("rk3538", RkVop2State, rk3538, false),
+};
+
 static void rk_vop2_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
     dc->realize = rk_vop2_realize;
+    device_class_set_props(dc, rk_vop2_properties);
     rc->phases.hold = rk_vop2_reset_hold;
     dc->desc = "Rockchip RK3588 VOP2 display controller";
 }

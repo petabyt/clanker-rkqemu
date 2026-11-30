@@ -1864,6 +1864,7 @@ static const RkStubBlock rk_stub_blocks[] = {
      * CON0 = M, CON1 = P | S<<6, CON2 = K, all per RK3588_PLL_RATE().
      */
     { .name = "cru", .base = 0xfd7c0000, .size = 0x1000, .hiword = true,
+      .plain_lo = 0xc10, .plain_hi = 0xc14,
       .read_hook = rk_stub_cru_main_read,
       .write_hook = rk_stub_atf_reset_write,
       .reset_vals = (const RkStubResetVal[]) {

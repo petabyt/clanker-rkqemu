@@ -1,12 +1,41 @@
 /dts-v1/;
 
+/memreserve/ 0x40000 0x52000; /* BL31 runtime, including BSS and tables */
+
 / {
 	model = "QEMU RK3539";
 	compatible = "qemu,rk3539";
 	#address-cells = <2>;
 	#size-cells = <2>;
-	aliases { serial0 = &uart; };
+	interrupt-parent = <&gic>;
+	aliases { serial0 = &uart; mmc0 = &emmc; };
 	chosen { stdout-path = "serial0:115200n8"; };
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0>;
+		};
+	};
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+	gic: interrupt-controller@fdf11000 {
+		compatible = "arm,gic-400";
+		#interrupt-cells = <3>;
+		#address-cells = <0>;
+		interrupt-controller;
+		reg = <0 0xfdf11000 0 0x1000>, <0 0xfdf12000 0 0x2000>,
+		      <0 0xfdf14000 0 0x2000>, <0 0xfdf16000 0 0x2000>;
+		interrupts = <1 9 4>;
+	};
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
+	};
 	memory@0 {
 		device_type = "memory";
 		reg = <0 0 0 0x40000000>;
@@ -14,9 +43,24 @@
 	uart: serial@fdc50000 {
 		compatible = "snps,dw-apb-uart";
 		reg = <0 0xfdc50000 0 0x100>;
+		interrupts = <0 54 4>;
 		reg-shift = <2>;
 		reg-io-width = <4>;
 		clock-frequency = <24000000>;
 		bootph-all;
+	};
+	emmc_clk: emmc-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <50000000>;
+	};
+	emmc: mmc@fde10000 {
+		compatible = "qemu,rk3539-dwcmshc";
+		reg = <0 0xfde10000 0 0x10000>;
+		interrupts = <0 185 4>;
+		clocks = <&emmc_clk>;
+		clock-names = "core";
+		bus-width = <8>;
+		non-removable;
 	};
 };

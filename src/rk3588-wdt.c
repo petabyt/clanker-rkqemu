@@ -3,6 +3,8 @@
 #include "hw/core/sysbus.h"
 #include "qemu/timer.h"
 #include "system/watchdog.h"
+#include "system/address-spaces.h"
+#include "hw/core/qdev-properties.h"
 
 #define TYPE_RK3588_WDT "rk3588-wdt"
 OBJECT_DECLARE_SIMPLE_TYPE(RK3588WdtState, RK3588_WDT)
@@ -16,6 +18,7 @@ struct RK3588WdtState {
     int64_t deadline_ns;
     uint32_t control;
     uint32_t top;
+    bool check_routing;
 };
 
 static void rk3588_wdt_reload(RK3588WdtState *s)
@@ -29,6 +32,19 @@ static void rk3588_wdt_reload(RK3588WdtState *s)
 
 static void rk3588_wdt_expired(void *opaque)
 {
+    RK3588WdtState *s = opaque;
+
+    if (s->check_routing) {
+        uint32_t cru = ldl_le_phys(&address_space_memory, 0xfd7c0c10);
+        uint32_t sgrf = ldl_le_phys(&address_space_memory, 0xfd586008);
+
+        /* The observed GenBook reset used first-global WDT routing and
+         * both BUSSGRF watchdog reset gates. Other routes are not modeled. */
+        if ((cru & 0x840) != 0x840 || (sgrf & 0xc00) != 0xc00) {
+            rk3588_wdt_reload(s);
+            return;
+        }
+    }
     watchdog_perform_action();
 }
 
@@ -112,11 +128,16 @@ static void rk3588_wdt_reset_hold(Object *obj, ResetType type)
     s->top = 0;
 }
 
+static const Property rk3588_wdt_properties[] = {
+    DEFINE_PROP_BOOL("check-routing", RK3588WdtState, check_routing, false),
+};
+
 static void rk3588_wdt_class_init(ObjectClass *oc, const void *data)
 {
     RESETTABLE_CLASS(oc)->phases.hold = rk3588_wdt_reset_hold;
     DEVICE_CLASS(oc)->desc = "RK3588 WDT0 (reset mode)";
     DEVICE_CLASS(oc)->user_creatable = false;
+    device_class_set_props(DEVICE_CLASS(oc), rk3588_wdt_properties);
 }
 
 static const TypeInfo rk3588_wdt_types[] = {

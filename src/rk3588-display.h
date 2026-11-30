@@ -2,6 +2,8 @@
 #define RK3588_DISPLAY_H
 
 #include "hw/core/boards.h"
+#include "rk3588-iommu.h"
+#include "rk3588-vop2.h"
 
 #define TYPE_RK3588_DISPLAY "rk3588-display"
 
@@ -17,6 +19,7 @@
  * UI redraw and inside screendump's qemu_console_co_wait_update.
  */
 void rk3588_display_init(MachineState *ms);
+void rk3539_display_init(RkVop2State *vop, RkIommuState *iommu);
 
 /*
  * Scanout refresh on demand: re-reads the active window and pushes the

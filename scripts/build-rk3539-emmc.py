@@ -15,16 +15,32 @@ SPL_SHA256 = '6ebbaa68737f4c02d0eea53e0ca9b83fa3e1b9f3e6ac286d6175cdfdf798ae41'
 SECTOR, SECTORS, UBOOT_LBA = 512, 32768, 0x4000
 
 
-def write_gpt(disk, fit):
-    """Create the vendor SPL's named uboot partition, with backup GPT."""
+def write_gpt(disk, fit, linux_fit, rootfs, sectors):
+    """Create the uboot partition and optional Linux FIT and rootfs partitions."""
     entries = bytearray(128 * 128)
     linux_data = uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le
-    last = SECTORS - 34
-    if len(fit) > (last - UBOOT_LBA + 1) * SECTOR:
-        raise SystemExit('FIT does not fit in the uboot partition')
-    struct.pack_into('<16s16sQQQ', entries, 0, linux_data, uuid.UUID(int=2).bytes_le,
-                     UBOOT_LBA, last, 0)
-    entries[56:66] = 'uboot'.encode('utf-16le')
+    last = sectors - 34
+    linux_lba = SECTORS
+
+    def partition(index, name, start, end, payload):
+        if len(payload) > (end - start + 1) * SECTOR:
+            raise SystemExit(f'Payload does not fit in the {name} partition')
+        offset = index * 128
+        struct.pack_into('<16s16sQQQ', entries, offset, linux_data,
+                         uuid.UUID(int=index + 2).bytes_le, start, end, 0)
+        label = name.encode('utf-16le')
+        entries[offset + 56:offset + 56 + len(label)] = label
+
+    partition(0, 'uboot', UBOOT_LBA, linux_lba - 1 if linux_fit else last, fit)
+    if linux_fit:
+        partition(1, 'linux', linux_lba, linux_lba + (len(linux_fit) - 1) // SECTOR,
+                   linux_fit)
+    if rootfs:
+        # Align the ext4 partition to 1 MiB, after the sector-rounded FIT.
+        root_lba = linux_lba + (len(linux_fit) + (1 << 20) - 1) // (1 << 20) * 2048
+        partition(2, 'rootfs', root_lba, root_lba + (len(rootfs) - 1) // SECTOR, rootfs)
+        if root_lba + (len(rootfs) - 1) // SECTOR > last:
+            raise SystemExit('Root filesystem does not fit on the disk')
 
     def write(lba, data):
         disk.seek(lba * SECTOR)
@@ -32,10 +48,10 @@ def write_gpt(disk, fit):
 
     mbr = bytearray(SECTOR)
     struct.pack_into('<B3sB3sII', mbr, 446, 0, b'\x00\x02\x00', 0xee,
-                     b'\xff' * 3, 1, SECTORS - 1)
+                     b'\xff' * 3, 1, sectors - 1)
     mbr[510:512] = b'\x55\xaa'
     write(0, mbr)
-    for here, peer, table in ((1, SECTORS - 1, 2), (SECTORS - 1, 1, SECTORS - 33)):
+    for here, peer, table in ((1, sectors - 1, 2), (sectors - 1, 1, sectors - 33)):
         header = bytearray(SECTOR)
         struct.pack_into('<8sIIIIQQQQ16sQIII', header, 0, b'EFI PART', 0x10000,
                          92, 0, 0, here, peer, 34, last, uuid.UUID(int=1).bytes_le,
@@ -44,6 +60,10 @@ def write_gpt(disk, fit):
         write(here, header)
         write(table, entries)
     write(UBOOT_LBA, fit)
+    if linux_fit:
+        write(linux_lba, linux_fit)
+    if rootfs:
+        write(root_lba, rootfs)
 
 
 def main():
@@ -51,6 +71,8 @@ def main():
     parser.add_argument('ddr', type=Path)
     parser.add_argument('--spl', type=Path, help='optional rk3538_spl_v1.02.bin')
     parser.add_argument('--fit', type=Path, help='FIT placed in a GPT uboot partition')
+    parser.add_argument('--linux-fit', type=Path, help='optional FIT in a second GPT partition')
+    parser.add_argument('--rootfs', type=Path, help='optional ext4 image in a third GPT partition')
     parser.add_argument('--mkimage', default=ROOT / 'experiments/u-boot/tools/mkimage')
     parser.add_argument('--output', type=Path, default=ROOT / 'build/rk3539/emmc.img')
     args = parser.parse_args()
@@ -66,6 +88,16 @@ def main():
     fit = args.fit.read_bytes() if args.fit else None
     if fit is not None and not fit.startswith(b'\xd0\x0d\xfe\xed'):
         parser.error('--fit is not a FIT image')
+    linux_fit = args.linux_fit.read_bytes() if args.linux_fit else None
+    if linux_fit is not None and (fit is None or not linux_fit.startswith(b'\xd0\x0d\xfe\xed')):
+        parser.error('--linux-fit requires --fit and must itself be a FIT image')
+    sectors = 128 * 1024 * 1024 // SECTOR if linux_fit else SECTORS
+    if linux_fit and len(linux_fit) > (sectors - SECTORS - 33) * SECTOR:
+        parser.error('--linux-fit is too large for the disk')
+    rootfs = args.rootfs.read_bytes() if args.rootfs else None
+    if rootfs is not None and (not linux_fit or len(rootfs) % SECTOR or
+                               rootfs[1080:1082] != b'\x53\xef'):
+        parser.error('--rootfs requires --linux-fit and a sector-aligned ext4 image')
 
     with tempfile.TemporaryDirectory(prefix='rk3539-idb-') as temp:
         idb = Path(temp) / 'idbloader.img'
@@ -91,9 +123,9 @@ def main():
     with args.output.open('wb') as disk:
         disk.seek(64 * 512)
         disk.write(packed)
-        disk.truncate(SECTORS * SECTOR)
+        disk.truncate(sectors * SECTOR)
         if fit is not None:
-            write_gpt(disk, fit)
+            write_gpt(disk, fit, linux_fit, rootfs, sectors)
     print(f'Built {args.output} (DDR ID block at eMMC user-area LBA 64)')
 
 

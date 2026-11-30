@@ -28,6 +28,12 @@
 #include "dw-apb-uart.h"
 #include "rk3588-sdhci.h"
 #include "rk3588-sfc.h"
+#include "rk3588-timer.h"
+#include "rk3588-i2c.h"
+#include "rk3588-dwmshc.h"
+#include "rk3588-iommu.h"
+#include "rk3588-hdmi.h"
+#include "rk3588-display.h"
 
 #define RK3539_SRAM_BASE    0xfafd0000ULL
 #define RK3539_DDR_ENTRY    0xfafd1000ULL
@@ -45,7 +51,10 @@
 #define RK3539_DDR_PHY      0xfd720000ULL
 #define RK3539_DDR_CTL      0xfd730000ULL
 #define RK3539_OTP          0xfd9e0000ULL
-#define RK3539_GIC_SPIS     224
+#define RK3539_GIC_SPIS     256 /* EVB FIQ debugger signal is SPI 243. */
+#define RK3539_GIC_CPU_IFS  4
+#define RK3539_GPIO_FIRST   0xfc300000ULL
+#define RK3539_GPIO_STRIDE  0x100000
 
 /* Register windows touched by the v1.03 blob. No physical training. */
 static const struct {
@@ -53,25 +62,28 @@ static const struct {
     unsigned size;
     const char *name;
 } rk3539_windows[] = {
-    { 0xfd000000, 0x20000, "spl-cru" },
-    { 0xfd020000, 0x1000, "cru" },
-    { 0xfd028000, 0x1000, "ddr-cru" },
-    { 0xfd070000, 0x1000, "spl-cru-aux" },
-    { 0xfd080000, 0x1000, "otp-cru" },
+    { 0xfd000000, 0x91000, "cru" },
     { 0xfd100000, 0x1000, "bl31-sys-grf" },
     { 0xfd110000, 0x1000, "bl31-grf" },
     { RK3539_DDR_GRF, 0x1000, "ddr-grf" },
     { 0xfd170000, 0x1000, "vo-grf" },
     { 0xfd180000, 0x2000, "system-grf" },
-    { 0xfd190000, 0x1000, "otp-grf" },
+    { 0xfd190000, 0x10000, "phpl-grf" },
+    { 0xfdb80000, 0x10000, "hdmi-phy" },
+    { 0xfd1b0000, 0x80000, "ioc-grf" },
     { 0xfd300000, 0x1000, "secure-cru" },
     { 0xfd310000, 0x1000, "spl-security" },
     { 0xfd320000, 0x1000, "secure-grf" },
     { 0xfd330000, 0x1000, "bl31-security" },
+    /* SCMI clock-rate changes program these PVTPLL windows. */
+    { 0xfd500000, 0x100, "core0-pvtpll" },
+    { 0xfd510000, 0x100, "core1-pvtpll" },
+    { 0xfd520000, 0x100, "bl31-pvtpll" },
+    { 0xfd600000, 0x100, "gpu-pvtpll" },
     { RK3539_DDR_PHY, 0x1000, "ddr-phy" },
     { RK3539_DDR_CTL, 0x5000, "ddr-controller" },
-    { RK3539_OTP, 0x2000, "otp" },
     { 0xfdba0000, 0x1000, "spl-board-setup" },
+    { 0xfdbc0000, 0x1000, "macphy" },
     { 0xfdc74000, 0x5000, "bl31-pmu" },
     { 0xfde30000, 0x1000, "empty-nand" },
 };
@@ -98,15 +110,20 @@ static uint64_t rk3539_regs_read(void *opaque, hwaddr off, unsigned size)
     uint32_t *regs = s->regs;
 
     switch (s->base + off) {
+    case 0xfd180408: /* PMU_GRF HDMI HPD: fixed attached sink. */
+        return 1 << 3;
+    case 0xfdb80000 + 4 * 0xa9: /* Innosilicon pre-PLL lock. */
+        return !(regs[0xa0] & 1) && regs[0xa1] && (regs[0xb0] & 4);
+    case 0xfdb80000 + 4 * 0xaf: /* Innosilicon post-PLL lock. */
+        return !(regs[0xaa] & 1) && (regs[0xb0] & 4);
     case 0xfdc78080: /* Secondary cores are powered off. */
         return regs[off / 4] | 0xe;
     case 0xfde30000:
         return regs[0] | (1 << 9); /* NFC ready even without a chip. */
     case 0xfd070004: /* PLL CON1 lock for the SPL clock driver. */
     case 0xfd070044:
+    case 0xfd028024: /* DDR PLL CON1, also polled by the BSP clock driver. */
         return regs[off / 4] | (1 << 10);
-    case RK3539_OTP + 0x16c:
-        return 6; /* Empty OTP; reads and setup complete immediately. */
     case RK3539_DDR_CTL + 0x324: /* SWSTAT acknowledges SWCTL. */
         return regs[0x320 / 4] & 1;
     case RK3539_DDR_CTL + 0x04: /* Normal mode or requested self-refresh. */
@@ -132,7 +149,10 @@ static void rk3539_regs_write(void *opaque, hwaddr off, uint64_t val,
 
     if (s->base + off == RK3539_DDR_CTL + 0x10) {
         val &= ~(1u << 31); /* MRCTRL0.mr_wr self-clears. */
-    } else if (s->base == RK3539_DDR_GRF) {
+    } else if (s->base == RK3539_DDR_GRF ||
+               (s->base == 0xfdbc0000 &&
+                (off == 0xa0 || off == 0xb0 || off == 0xb4))) {
+        /* rockchip-fephy uses hiword masks for these PHY controls. */
         uint32_t mask = val >> 16;
 
         val = (s->regs[off / 4] & ~mask) | (val & mask);
@@ -306,7 +326,11 @@ static DeviceState *rk3539_create_gic(DeviceState *cpu)
     };
 
     qdev_prop_set_uint32(gic, "revision", 2);
-    qdev_prop_set_uint32(gic, "num-cpu", 1);
+    /* The SoC has four GIC CPU interfaces even when only CPU0 runs.
+     * QEMU's UP GIC makes ITARGETSR RAZ/WI, so this SMP guest would
+     * otherwise find no target for a CPU0 software interrupt.
+     */
+    qdev_prop_set_uint32(gic, "num-cpu", RK3539_GIC_CPU_IFS);
     qdev_prop_set_uint32(gic, "num-irq", RK3539_GIC_SPIS + GIC_INTERNAL);
     qdev_prop_set_bit(gic, "has-security-extensions", true);
     qdev_prop_set_bit(gic, "has-virtualization-extensions", true);
@@ -317,13 +341,44 @@ static DeviceState *rk3539_create_gic(DeviceState *cpu)
     sysbus_mmio_map(bus, 3, 0xfdf16000);
     for (size_t i = 0; i < ARRAY_SIZE(inputs); i++) {
         qdev_connect_gpio_out(cpu, i, qdev_get_gpio_in(gic, RK3539_GIC_SPIS + timers[i]));
-        sysbus_connect_irq(bus, i, qdev_get_gpio_in(cpu, inputs[i]));
+        /* Each output class has one line per interface; wire CPU0 only. */
+        sysbus_connect_irq(bus, i * RK3539_GIC_CPU_IFS,
+                           qdev_get_gpio_in(cpu, inputs[i]));
     }
     return gic;
 }
 
+static void rk3539_create_hdmi(DeviceState *gic)
+{
+    static const unsigned spis[] = { 162, 163, 164, 165, 144 };
+    SysBusDevice *hdmi = SYS_BUS_DEVICE(qdev_new(TYPE_RK3588_HDMI));
+
+    sysbus_realize_and_unref(hdmi, &error_fatal);
+    sysbus_mmio_map(hdmi, 0, 0xfdb00000);
+    for (size_t i = 0; i < ARRAY_SIZE(spis); i++) {
+        sysbus_connect_irq(hdmi, i, qdev_get_gpio_in(gic, spis[i]));
+    }
+}
+
+static void rk3539_create_vop(DeviceState *gic)
+{
+    DeviceState *dev = qdev_new(TYPE_RK3588_VOP2);
+    SysBusDevice *vop = SYS_BUS_DEVICE(dev);
+    RkIommuState *iommu = rk3588_create_iommu_window(0xfdbe7e00, 0x100);
+
+    qdev_prop_set_bit(dev, "rk3538", true);
+    sysbus_realize_and_unref(vop, &error_fatal);
+    sysbus_mmio_map(vop, 0, 0xfdbe0000);
+    sysbus_connect_irq(vop, 0, qdev_get_gpio_in(gic, 160));
+    create_unimplemented_device("rk3539.vop-post", 0xfdbe6400, 0x900);
+    rk3539_display_init(RK3588_VOP2(dev), iommu);
+}
+
 static void rk3539_init(MachineState *ms)
 {
+    static const struct { hwaddr base; unsigned spi; } sd_hosts[] = {
+        { 0xfdd00000, 184 }, { 0xfdd10000, 183 }, { 0xfde00000, 182 },
+    };
     Object *cpu = object_new(ms->cpu_type);
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *sram = g_new0(MemoryRegion, 1);
@@ -332,7 +387,9 @@ static void rk3539_init(MachineState *ms)
     MemoryRegion *gate = g_new0(MemoryRegion, 1);
     RK3539Boot *boot = g_new0(RK3539Boot, 1);
     BlockBackend *emmc = blk_by_name("emmc");
-    DeviceState *uart, *sfc, *gic;
+    DeviceState *uart, *sfc, *gic, *timer, *i2c, *otp;
+    SysBusDevice *ehci, *ohci;
+    DeviceState *rkce;
     RK3539Regs *ddr_ctl = NULL;
     uint32_t *ddr_grf = NULL;
     uint8_t *idle_code;
@@ -375,6 +432,12 @@ static void rk3539_init(MachineState *ms)
                           "rk3539.boot-gate", 4);
     memory_region_add_subregion(sysmem, RK3539_BOOT_GATE, gate);
 
+    /* Cortex-A55 advertises AArch32 debug, but QEMU leaves DBGDIDR absent.
+     * Match its six breakpoints and four watchpoints (ID_AA64DFR0_EL1).
+     */
+    if (object_dynamic_cast(cpu, ARM_CPU_TYPE_NAME("cortex-a55"))) {
+        ARM_CPU(cpu)->isar.dbgdidr = 0x3516d000;
+    }
     object_property_set_bool(cpu, "has_el3", true, &error_fatal);
     object_property_set_int(cpu, "cntfrq", 24000000, &error_fatal);
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
@@ -387,14 +450,98 @@ static void rk3539_init(MachineState *ms)
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(uart), 0, RK3539_UART_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0, qdev_get_gpio_in(gic, 54));
+
+    /* The EVB enables UART2 as well as the UART0 debug console. */
+    uart = qdev_new(TYPE_DW_APB_UART);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(uart), 0, 0xfe060000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0, qdev_get_gpio_in(gic, 56));
+
+    /* EVB timer has the same rk3288 register layout as the RK3588 timer. */
+    timer = qdev_new(TYPE_RK3588_TIMER);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(timer), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(timer), 0, 0xfce00000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(timer), 0, qdev_get_gpio_in(gic, 67));
+
+    /* EVB I2C2, with no external devices attached. */
+    i2c = qdev_new(TYPE_RK3588_I2C);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(i2c), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(i2c), 0, 0xfe010000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(i2c), 0, qdev_get_gpio_in(gic, 50));
+
+    /* BSP debug probes read EDDEVID; no external debug features are modeled. */
+    create_unimplemented_device("rk3539.cpu-debug", 0xfc204000, 0x4000);
+    create_unimplemented_device("rk3539.cspmu", 0xfc20c000, 0x4000);
+    create_unimplemented_device("rk3539.tsadc", 0xfdd90000, 0x400);
+    create_unimplemented_device("rk3539.acodec", 0xfdb90000, 0x1000);
+    rk3539_create_hdmi(gic);
+    create_unimplemented_device("rk3539.hdmi-earc", 0xfdc80000, 0x10000);
+    rk3539_create_vop(gic);
+    create_unimplemented_device("rk3539.tve", 0xfdbf0000, 0x4000);
+    create_unimplemented_device("rk3539.vdac", 0xfdbb0000, 0x300);
+    create_unimplemented_device("rk3539.pwm0", 0xfca00000, 0x1000);
+    create_unimplemented_device("rk3539.pwm2", 0xfca20000, 0x1000);
+    create_unimplemented_device("rk3539.pwm3", 0xfca30000, 0x1000);
+    create_unimplemented_device("rk3539.rkdma", 0xfdfd0000, 0x2000);
+    /* No hardware entropy: never report data ready. */
+    create_unimplemented_device("rk3539.rng", 0xfd900000, 0x200);
+    create_unimplemented_device("rk3539.crypto", 0xfd910000, 0x2000);
+    rkce = sysbus_create_simple("rk3539-rkce", 0xfd940000, NULL);
+    if (object_property_get_bool(OBJECT(rkce), "synthetic-keylad", &error_fatal)) {
+        sysbus_mmio_map(SYS_BUS_DEVICE(rkce), 1, 0xfd930000);
+        sysbus_mmio_map(SYS_BUS_DEVICE(rkce), 2, 0xfd980000);
+    }
+    sysbus_create_simple("rk3539-rng", 0xfd920000, NULL);
+    sysbus_create_simple("rk3539-saradc", 0xfdda0000, qdev_get_gpio_in(gic, 195));
+    create_unimplemented_device("rk3539.pdm", 0xfdf70000, 0x1000);
+    create_unimplemented_device("rk3539.sai", 0xfdb30000, 0x1000);
+    create_unimplemented_device("rk3539.sai", 0xfdb40000, 0x1000);
+    create_unimplemented_device("rk3539.sai", 0xfdd20000, 0x1000);
+    create_unimplemented_device("rk3539.sai", 0xfdf30000, 0x1000);
+    create_unimplemented_device("rk3539.spdif-rx", 0xfdb20000, 0x1000);
+    create_unimplemented_device("rk3539.spdif-tx", 0xfdf50000, 0x1000);
+    create_unimplemented_device("rk3539.mac", 0xfdb50000, 0x10000);
+    create_unimplemented_device("rk3539.gmac", 0xfdd80000, 0x10000);
+    rk3588_create_iommu_window(0xfd800800, 0x40);
+    rk3588_create_iommu_window(0xfd810f00, 0x100);
+    rk3588_create_iommu_window(0xfd820f00, 0xc8);
+    rk3588_create_iommu_window(0xfd830800, 0x100);
+    rk3588_create_iommu_window(0xfda10a00, 0x100);
+    create_unimplemented_device("rk3539.rga", 0xfd810000, 0xf00);
+    create_unimplemented_device("rk3539.vdpu", 0xfd800400, 0x400);
+    create_unimplemented_device("rk3539.jpegd", 0xfd820000, 0x400);
+    create_unimplemented_device("rk3539.iep", 0xfd830000, 0x700);
+    create_unimplemented_device("rk3539.vdpp", 0xfd831000, 0x500);
+    create_unimplemented_device("rk3539.vdpp-coeff", 0xfd832800, 0x50);
+    create_unimplemented_device("rk3539.rkvdec", 0xfda10000, 0x700);
+    /* No Synopsys ID: the DWC3 driver declines to bind. */
+    create_unimplemented_device("rk3539.dwc3", 0xfc000000, 0x100000);
+    ehci = SYS_BUS_DEVICE(qdev_new("platform-ehci-usb"));
+    ohci = SYS_BUS_DEVICE(qdev_new("sysbus-ohci"));
+    sysbus_realize_and_unref(ehci, &error_fatal);
+    sysbus_mmio_map(ehci, 0, 0xfc100000);
+    sysbus_connect_irq(ehci, 0, qdev_get_gpio_in(gic, 191));
+    sysbus_realize_and_unref(ohci, &error_fatal);
+    sysbus_mmio_map(ohci, 0, 0xfc180000);
+    sysbus_connect_irq(ohci, 0, qdev_get_gpio_in(gic, 192));
 
     /* Early DDR firmware probes and pinmux writes, before training. */
-    create_unimplemented_device("rk3539.uart-pinmux", 0xfd1b0000, 4 * KiB);
+    for (unsigned i = 0; i < 7; i++) {
+        create_unimplemented_device("rk3539.gpio-bank",
+                                    RK3539_GPIO_FIRST + i * RK3539_GPIO_STRIDE,
+                                    0x200);
+    }
     create_unimplemented_device("rk3539.ddr-early", 0xfd740000, 4 * KiB);
     create_unimplemented_device("rk3539.ddr-early-grf", 0xfdfb0000, 4 * KiB);
     /* The architectural counter already runs; accept firmware timer setup. */
     create_unimplemented_device("rk3539.counter-setup", 0xfd9b0000, 0x1000);
     create_unimplemented_device("rk3539.ns-counter-setup", 0xfdc10000, 0x1000);
+    otp = qdev_new("rk3539-otp");
+    qdev_prop_set_bit(otp, "secure-only", true);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(otp), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(otp), 0, 0xfd9c0000);
+    sysbus_create_simple("rk3539-otp", RK3539_OTP, NULL);
 
     for (size_t i = 0; i < ARRAY_SIZE(rk3539_windows); i++) {
         RK3539Regs *s = &boot->windows[i];
@@ -419,6 +566,13 @@ static void rk3539_init(MachineState *ms)
         rk3539_load_idb(boot, emmc);
     }
     rk35xx_create_emmc(0xfde10000, gic, 185, emmc);
+    for (size_t i = 0; i < ARRAY_SIZE(sd_hosts); i++) {
+        SysBusDevice *host = SYS_BUS_DEVICE(qdev_new(TYPE_RK3588_DWMSHC));
+
+        sysbus_realize_and_unref(host, &error_fatal);
+        sysbus_mmio_map(host, 0, sd_hosts[i].base);
+        sysbus_connect_irq(host, 0, qdev_get_gpio_in(gic, sd_hosts[i].spi));
+    }
     /* SPL probes for SPI flash even when booting from eMMC; leave it empty. */
     sfc = qdev_new(TYPE_RK3588_SFC);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(sfc), &error_fatal);

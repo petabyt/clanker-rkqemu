@@ -22,6 +22,12 @@ ATF_MARKERS = (b'NOTICE:  BL31:', b'fwver: v1.04',
                b'BL31: Preparing for EL3 exit to normal world')
 ATF_EXIT = b'Exception return from AArch64 EL3 to AArch64 EL2 PC 0x200000'
 UBOOT_MARKER = b'\nRK3539_UBOOT_OK\r\n'
+LINUX_BOOT = (b'mmc dev 0 && part start mmc 0 linux linux_lba && '
+              b'part size mmc 0 linux linux_blocks && '
+              b'mmc read 0x10000000 ${linux_lba} ${linux_blocks} && '
+              b'setenv bootargs %s rdinit=/bin/busybox -- sh && bootm 0x10000000\n')
+LINUX_REPLY = re.compile(rb'\nRK3539_BUSYBOX_OK\r?\naarch64\r?\n')
+LINUX_FAILURE = re.compile(rb'Kernel panic|Internal error: Oops')
 FAILURE = re.compile(rb'^(?:ERR|err:|error|OTP ERR|unknown device)', re.MULTILINE)
 
 
@@ -38,14 +44,19 @@ def main():
     parser.add_argument('--fit', action='store_true', help='require execution of the disk FIT probe')
     parser.add_argument('--atf', action='store_true', help='require BL31 to enter BL33 at EL2')
     parser.add_argument('--uboot', action='store_true', help='run a command at the U-Boot prompt')
+    parser.add_argument('--linux', action='store_true', help='boot Linux from eMMC and test its BusyBox shell')
+    parser.add_argument('--linux-console', default='console=ttyS0,115200 earlycon')
+    parser.add_argument('--expect-machine', help='require this Linux device tree model')
     args = parser.parse_args()
-    atf = args.atf or args.uboot
+    uboot = args.uboot or args.linux
+    atf = args.atf or uboot
     fit = args.fit or atf
     spl = args.spl or fit
 
     with tempfile.TemporaryDirectory(prefix='rk3539-ddr-') as temp:
         log = Path(temp) / 'return.log'
-        output, trace = run_boot(args.qemu, args.image, spl, fit, args.uboot, log)
+        linux_command = LINUX_BOOT % args.linux_console.encode() if args.linux else None
+        output, trace = run_boot(args.qemu, args.image, spl, fit, uboot, linux_command, log)
     banner, done, returned = BANNER.search(output), DONE.search(output), RETURN.search(trace)
     failed = not banner or not done or not returned or int(returned[1], 16) != 0
     if spl:
@@ -58,8 +69,16 @@ def main():
         if atf:
             markers = markers[:-1] + ATF_MARKERS + markers[-1:]
             failed = ATF_EXIT not in trace
-        if args.uboot:
-            markers = markers[:-1] + (b'\nU-Boot ', b'DRAM:  1 GiB', b'=> ', UBOOT_MARKER)
+        if uboot:
+            markers = markers[:-1] + (b'\nU-Boot ', b'DRAM:  1 GiB', b'=> ')
+            if args.linux:
+                markers += (b'blocks read: OK', b'Starting kernel', b'Linux version')
+                if args.expect_machine:
+                    markers += (b'Machine model: ' + args.expect_machine.encode(),)
+                markers += (b'Run /bin/busybox as init',)
+                failed |= not LINUX_REPLY.search(output)
+            else:
+                markers += (UBOOT_MARKER,)
         for marker in markers:
             start = output.find(marker, pos)
             if start < 0:
@@ -70,7 +89,10 @@ def main():
     if atf:
         # Expected on this image: it contains no OP-TEE (BL32).
         diagnostics = diagnostics.replace(b'ERROR:   Error initializing runtime service opteed_fast', b'')
-    if failed or FAILURE.search(diagnostics) or b'Taking exception' in trace:
+    # Linux normally takes SMCs, HVCs, interrupts and userspace exceptions.
+    firmware_trace = trace.partition(ATF_EXIT)[0] if args.linux else trace
+    if (failed or FAILURE.search(diagnostics) or b'Taking exception' in firmware_trace or
+            (args.linux and LINUX_FAILURE.search(output))):
         raise SystemExit(f'FAIL: expected boot checkpoint was not reached:\n'
                          f'{output.decode(errors="replace")}\n'
                          f'{trace[:2000].decode(errors="replace")}')
@@ -93,6 +115,12 @@ def main():
             if ((line.startswith('U-Boot ') and not line.startswith('U-Boot SPL')) or
                     line.startswith(('DRAM:', '=> ')) or line == 'RK3539_UBOOT_OK'):
                 print(line)
+    if args.linux:
+        for line in output.decode(errors='replace').splitlines():
+            if any(marker in line for marker in ('blocks read: OK', 'Starting kernel', 'Linux version', 'Machine model:',
+                                                  'Run /bin/busybox as init')) or line in (
+                    'RK3539_BUSYBOX_OK', 'aarch64'):
+                print(line)
 
     with tempfile.TemporaryDirectory(prefix='rk3539-emmc-') as temp:
         blank = Path(temp) / 'blank.img'
@@ -105,14 +133,15 @@ def main():
                 b'no valid Rockchip v2 header' not in result.stdout):
             raise SystemExit(f'FAIL: blank eMMC was not rejected: {result.stdout!r}')
 
-    result = ('ran a command in U-Boot' if args.uboot else
+    result = ('booted Linux and ran a command in BusyBox' if args.linux else
+              'ran a command in U-Boot' if args.uboot else
               'executed BL33 at EL2 via BL31' if atf else
               'executed the FIT probe' if fit else
               'reached SPL board init' if spl else 'DDR blob returned success')
     print(f'PASS: RK3539 {result} from eMMC; blank eMMC rejected')
 
 
-def run_boot(qemu, image, spl, fit, uboot, log):
+def run_boot(qemu, image, spl, fit, uboot, linux_command, log):
     # The SPL test stops at board init, not at the later MMC bring-up.
     mask = 'cpu,int,guest_errors' if fit or not spl else 'cpu'
     addrs = '0xffff0000+4,0x03d00000+4' if spl else '0xffff0000+4'
@@ -125,8 +154,9 @@ def run_boot(qemu, image, spl, fit, uboot, log):
                           stderr=subprocess.STDOUT) as proc, \
             selectors.DefaultSelector() as selector:
         selector.register(proc.stdout, selectors.EVENT_READ)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + (60 if linux_command else 10)
         sent = False
+        shell_sent = False
         try:
             while (remaining := deadline - time.monotonic()) > 0:
                 if selector.select(min(remaining, 0.05)):
@@ -135,10 +165,17 @@ def run_boot(qemu, image, spl, fit, uboot, log):
                         break
                     output += chunk
                 if uboot and not sent and b'=> ' in output:
-                    proc.stdin.write(b'echo RK3539_UBOOT_OK\n')
+                    proc.stdin.write(linux_command or b'echo RK3539_UBOOT_OK\n')
                     proc.stdin.flush()
                     sent = True
-                if uboot and UBOOT_MARKER in output:
+                if linux_command and sent and not shell_sent and b'# \x1b[6n' in output:
+                    # Answer line editing's cursor-position query as a terminal would.
+                    proc.stdin.write(b'\x1b[1;1Recho RK3539_BUSYBOX_OK; /bin/busybox uname -m\n')
+                    proc.stdin.flush()
+                    shell_sent = True
+                if linux_command and LINUX_REPLY.search(output):
+                    break
+                if uboot and not linux_command and UBOOT_MARKER in output:
                     break
                 if fit and not uboot and FIT_MARKERS[-1] in output:
                     break

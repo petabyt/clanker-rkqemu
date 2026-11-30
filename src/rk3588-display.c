@@ -88,6 +88,8 @@ struct RkDisplay {
     uint32_t indexed_sw, indexed_sh, indexed_dw, indexed_dh, indexed_ox, indexed_oy;
     uint8_t *rgb_snapshot;
     size_t rgb_snapshot_size;
+    RkVop2State *vop;
+    RkIommuState *iommu;
 };
 
 static void rk_display_unmap(pixman_image_t *image, void *unused)
@@ -230,6 +232,58 @@ static bool rk_display_indexed(RkDisplay *s, uint32_t addr, uint32_t vir)
     return true;
 }
 
+static bool rk3539_display_update(RkDisplay *s)
+{
+    uint32_t addr, pitch, width, height;
+    bool rb_swap;
+    DisplaySurface *ds;
+    size_t row, bytes;
+
+    if (!rk3538_vop_scanout(s->vop, &addr, &pitch, &width, &height, &rb_swap) ||
+        width > 4096 || height > 4096 || pitch < width * 4 ||
+        (uint64_t)addr + (uint64_t)pitch * (height - 1) + width * 4 > (1ULL << 32)) {
+        if (s->surface_ready) {
+            qemu_console_set_surface(s->con, NULL);
+            s->surface_ready = false;
+        }
+        return true;
+    }
+
+    row = width * 4;
+    bytes = row * height;
+    if (bytes != s->rgb_snapshot_size) {
+        s->rgb_snapshot = g_realloc(s->rgb_snapshot, bytes);
+        s->rgb_snapshot_size = bytes;
+    }
+    for (uint32_t y = 0; y < height; y++) {
+        if (rk3588_iommu_dma_read(s->iommu, addr + y * pitch,
+                                  s->rgb_snapshot + y * row, row) != MEMTX_OK) {
+            return true;
+        }
+    }
+    if (rb_swap) {
+        for (size_t i = 0; i < bytes; i += 4) {
+            uint8_t blue = s->rgb_snapshot[i];
+
+            s->rgb_snapshot[i] = s->rgb_snapshot[i + 2];
+            s->rgb_snapshot[i + 2] = blue;
+        }
+    }
+    if (!s->surface_ready || s->width != width || s->height != height) {
+        ds = qemu_create_displaysurface(width, height);
+        qemu_console_set_surface(s->con, ds);
+        s->surface_ready = true;
+        s->width = width;
+        s->height = height;
+    }
+    ds = qemu_console_surface(s->con);
+    if (memcmp(surface_data(ds), s->rgb_snapshot, bytes)) {
+        memcpy(surface_data(ds), s->rgb_snapshot, bytes);
+        qemu_console_update_full(s->con);
+    }
+    return true;
+}
+
 static bool rk_display_gfx_update(void *opaque)
 {
     RkDisplay *s = opaque;
@@ -241,6 +295,9 @@ static bool rk_display_gfx_update(void *opaque)
 
     if (!s->con) {
         return true;            /* console not created yet (pre-notifier) */
+    }
+    if (s->vop) {
+        return rk3539_display_update(s);
     }
     if (!rk_display_get_window(&ctl, &addr, &vir, &act)) {
         return true;
@@ -392,11 +449,12 @@ static const TypeInfo rk3588_display_types[] = {
 
 DEFINE_TYPES(rk3588_display_types)
 
-void rk3588_display_init(MachineState *ms)
+static void rk_display_init(RkVop2State *vop, RkIommuState *iommu)
 {
     DeviceState *dev = qdev_new(TYPE_RK3588_DISPLAY);
 
-    (void)ms;
+    RK3588_DISPLAY(dev)->vop = vop;
+    RK3588_DISPLAY(dev)->iommu = iommu;
     /*
      * The id is what `screendump <file> hdmi` resolves the console by
      * (qdev_find_recursive walks the default sysbus); assign it before
@@ -405,4 +463,14 @@ void rk3588_display_init(MachineState *ms)
     DEVICE(dev)->id = g_strdup("hdmi");
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     rk_display_state = RK3588_DISPLAY(dev);
+}
+
+void rk3588_display_init(MachineState *ms)
+{
+    rk_display_init(NULL, NULL);
+}
+
+void rk3539_display_init(RkVop2State *vop, RkIommuState *iommu)
+{
+    rk_display_init(vop, iommu);
 }
