@@ -277,7 +277,8 @@ $(QEMU_BUILD)/config.status: $(QEMU_DIR)/configure $(QEMU_PATCH) \
 		exit 1; \
 	fi
 	@mkdir -p $(QEMU_BUILD)
-	cd $(QEMU_BUILD) && ../../$(QEMU_DIR)/configure --target-list=$(QEMU_TARGETS)
+	cd $(QEMU_BUILD) && ../../$(QEMU_DIR)/configure \
+		--target-list=$(QEMU_TARGETS) --disable-werror
 
 # ninja re-checks sources/build.ninja itself, so this stays correct as ./src
 # and the qemu.patch change (QEMU's Makefile wrapper regenerates build.ninja).
