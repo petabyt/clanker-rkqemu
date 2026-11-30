@@ -1,0 +1,72 @@
+# CI for the RK3588 QEMU platform model (rkqemu).
+#
+# Scope: a fresh checkout of this repo alone.  futo-bootloader, tiny-core,
+# the Armbian SD images, private/ blobs and the ATF/u-boot trees are NOT
+# part of the checkout (gitignored), so the SD-boot / desktop / coverage
+# milestones cannot run here.  What CI does:
+#
+#   1. Build qemu-system-aarch64 from the pinned qemu submodule with
+#      qemu.patch applied by the top-level Makefile (its idempotent
+#      apply/reverse-check gate runs on a pristine tree every build).
+#   2. Run the self-contained qtest regressions in scripts/ — the ones
+#      that only need the built binary (no external firmware or images).
+#      Validated as a complete passing set on 2026-11-30.
+#
+# Test scratch: several scripts hardcode /tmp/opencode as their scratch
+# directory, so the job creates it up front instead of touching scripts.
+#
+# Deps: QEMU master vendors meson 1.12 as a wheel in qemu/python/wheels/
+# (configure's mkvenv uses it), so no distro meson is installed — the
+# ubuntu-24.04 one (1.4) is below QEMU's accepted >=1.6.0 anyway.
+# pixman is kept: the machine's ramfb display path builds against it.
+
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout (with pinned qemu submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build libglib2.0-dev libpixman-1-dev zlib1g-dev pkg-config
+
+      - name: Create test scratch directory
+        run: mkdir -p /tmp/opencode
+
+      - name: Build qemu-system-aarch64
+        run: make qemu
+
+      - name: Self-contained qtest regressions
+        run: |
+          set -e
+          for t in \
+            test-rk-boot-devices \
+            test-rk-pcie-its \
+            test-rk-pcie-config \
+            test-rk-pcie-reset \
+            test-rk-vdec-dma \
+            test-rk3539-macphy \
+            test-rk3539-otp \
+            test-rk3588-wdt-routing \
+            test-rk-dwc3-idle
+          do
+            echo "=== $t"
+            python3 "scripts/$t.py"
+          done
