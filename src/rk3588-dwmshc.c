@@ -185,8 +185,8 @@ static void dwmshc_fifo_request(RK3588DwMshcState *s)
 /* Byte-wise card access: sdbus_read_data asserts on a zero-length read. */
 static void dwmshc_card_read(RK3588DwMshcState *s, uint8_t *buf, size_t len)
 {
-    for (size_t i = 0; i < len; i++) {
-        buf[i] = sdbus_read_byte(&s->sdbus);
+    if (len) {
+        sdbus_read_data(&s->sdbus, buf, len);
     }
 }
 

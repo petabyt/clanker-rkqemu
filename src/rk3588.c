@@ -173,6 +173,8 @@ static bool rk3588_bl33_explicit;
 static bool rk3588_vgpu;
 /* Raw Mask-ROM-style SRAM payload, not a USB Mask ROM implementation. */
 static bool rk3588_sram_boot;
+/* QEMU-only xHCI adapter for packaged EL3/EL2 boot tests. */
+static bool rk3588_payload_xhci;
 static bool rk3588_maskrom_test;
 static uint8_t *rk3588_sram_image;
 static size_t rk3588_sram_image_size;
@@ -1097,7 +1099,7 @@ static void rk3588_create_usb(DeviceState *gic)
                                        controller with no device behind it */
     };
 
-    if (rk3588_sram_boot) {
+    if (rk3588_sram_boot || rk3588_payload_xhci) {
         rk3588_create_sram_xhci(gic);
     }
 
@@ -1738,6 +1740,19 @@ static void rk3588_set_sram_boot(Object *obj, Visitor *v, const char *name,
     visit_type_bool(v, name, &rk3588_sram_boot, errp);
 }
 
+static void rk3588_get_payload_xhci(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    bool val = rk3588_payload_xhci;
+    visit_type_bool(v, name, &val, errp);
+}
+
+static void rk3588_set_payload_xhci(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    visit_type_bool(v, name, &rk3588_payload_xhci, errp);
+}
+
 static void rk3588_get_maskrom_test(Object *obj, Visitor *v, const char *name,
                                     void *opaque, Error **errp)
 {
@@ -1857,6 +1872,12 @@ static void rk3588_machine_class_init(ObjectClass *oc, const void *data)
                               NULL, NULL);
     object_class_property_set_description(oc, "sram-boot",
         "Load raw -bios as a pre-DDR SRAM first stage (not USB Mask ROM)");
+
+    object_class_property_add(oc, "payload-xhci", "boolean",
+                              rk3588_get_payload_xhci, rk3588_set_payload_xhci,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "payload-xhci",
+        "Enable the experimental USB-A xHCI adapter for packaged boot images");
 
     object_class_property_add(oc, "maskrom-test", "boolean",
                               rk3588_get_maskrom_test, rk3588_set_maskrom_test,

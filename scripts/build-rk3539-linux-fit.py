@@ -12,6 +12,7 @@ def main():
     for name in ('mkimage', 'kernel', 'dtb', 'output'):
         parser.add_argument(f'--{name}', type=Path, required=True)
     parser.add_argument('--initramfs', type=Path)
+    parser.add_argument('--load-address', type=lambda x: int(x, 0), default=0x08000000)
     args = parser.parse_args()
     with args.kernel.open('rb') as kernel:
         kernel.seek(56)
@@ -23,7 +24,7 @@ def main():
         images = []
         for name, kind, path, extra in (
             ('kernel', 'kernel', args.kernel,
-             'os = "linux"; load = <0x08000000>; entry = <0x08000000>;'),
+             f'os = "linux"; load = <{args.load_address:#x}>; entry = <{args.load_address:#x}>;'),
             ('ramdisk', 'ramdisk', args.initramfs, 'os = "linux";'),
             ('fdt', 'flat_dt', args.dtb, ''),
         ):

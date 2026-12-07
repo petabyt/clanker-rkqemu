@@ -46,6 +46,7 @@
 #include "system/physmem.h"
 #include "qapi/error.h"
 #include "rk3588-display.h"
+#include "system/address-spaces.h"
 
 #define VOP2_BASE                   0xfdd90000ull
 #define VOP2_ESMART2                (VOP2_BASE + 0x1c00)
@@ -234,13 +235,31 @@ static bool rk_display_indexed(RkDisplay *s, uint32_t addr, uint32_t vir)
 
 static bool rk3539_display_update(RkDisplay *s)
 {
-    uint32_t addr, pitch, width, height;
+    uint32_t addr, pitch, width, height, dst_width, dst_height;
+    uint32_t route, disable, pre, post, prediv, fbdiv, driver, lanes, serial, pdata;
     bool rb_swap;
     DisplaySurface *ds;
     size_t row, bytes;
 
-    if (!rk3538_vop_scanout(s->vop, &addr, &pitch, &width, &height, &rb_swap) ||
+    /* This is a digital readiness model, not an electrical TMDS simulation.
+     * Read the live registers so disabling the link blanks an active VOP. */
+    route = ldl_phys(&address_space_memory, 0xfdbe0304);
+    disable = ldl_phys(&address_space_memory, 0xfdb00044);
+    pre = ldl_phys(&address_space_memory, 0xfdb80280);
+    post = ldl_phys(&address_space_memory, 0xfdb802a8);
+    prediv = ldl_phys(&address_space_memory, 0xfdb802ac);
+    fbdiv = ldl_phys(&address_space_memory, 0xfdb802b0);
+    driver = ldl_phys(&address_space_memory, 0xfdb802c0);
+    lanes = ldl_phys(&address_space_memory, 0xfdb802c8);
+    serial = ldl_phys(&address_space_memory, 0xfdb802f8);
+    pdata = ldl_phys(&address_space_memory, 0xfdb80008);
+    if ((route & 3) != 3 || (disable & (1 << 6)) || (pre & 1) ||
+        (post & 1) || !prediv || !fbdiv || !(driver & 4) ||
+        (lanes & 0xf) != 0xf || (serial & 0x70) != 0x70 || !(pdata & 1) ||
+        !rk3538_vop_scanout(s->vop, &addr, &pitch, &width, &height,
+                            &dst_width, &dst_height, &rb_swap) ||
         width > 4096 || height > 4096 || pitch < width * 4 ||
+        dst_width > 4096 || dst_height > 4096 ||
         (uint64_t)addr + (uint64_t)pitch * (height - 1) + width * 4 > (1ULL << 32)) {
         if (s->surface_ready) {
             qemu_console_set_surface(s->con, NULL);
@@ -249,16 +268,22 @@ static bool rk3539_display_update(RkDisplay *s)
         return true;
     }
 
-    row = width * 4;
-    bytes = row * height;
+    row = dst_width * 4;
+    bytes = row * dst_height;
     if (bytes != s->rgb_snapshot_size) {
         s->rgb_snapshot = g_realloc(s->rgb_snapshot, bytes);
         s->rgb_snapshot_size = bytes;
     }
-    for (uint32_t y = 0; y < height; y++) {
-        if (rk3588_iommu_dma_read(s->iommu, addr + y * pitch,
-                                  s->rgb_snapshot + y * row, row) != MEMTX_OK) {
+    g_autofree uint8_t *source = g_malloc(width * 4);
+    for (uint32_t y = 0; y < dst_height; y++) {
+        uint32_t src_y = (uint64_t)y * height / dst_height;
+        if (rk3588_iommu_dma_read(s->iommu, addr + src_y * pitch,
+                                  source, width * 4) != MEMTX_OK) {
             return true;
+        }
+        for (uint32_t x = 0; x < dst_width; x++) {
+            uint32_t src_x = (uint64_t)x * width / dst_width;
+            memcpy(s->rgb_snapshot + y * row + x * 4, source + src_x * 4, 4);
         }
     }
     if (rb_swap) {
@@ -269,12 +294,12 @@ static bool rk3539_display_update(RkDisplay *s)
             s->rgb_snapshot[i + 2] = blue;
         }
     }
-    if (!s->surface_ready || s->width != width || s->height != height) {
-        ds = qemu_create_displaysurface(width, height);
+    if (!s->surface_ready || s->width != dst_width || s->height != dst_height) {
+        ds = qemu_create_displaysurface(dst_width, dst_height);
         qemu_console_set_surface(s->con, ds);
         s->surface_ready = true;
-        s->width = width;
-        s->height = height;
+        s->width = dst_width;
+        s->height = dst_height;
     }
     ds = qemu_console_surface(s->con);
     if (memcmp(surface_data(ds), s->rgb_snapshot, bytes)) {

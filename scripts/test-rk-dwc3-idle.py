@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Check the DWC3 idle run/stop status used by the RK3588 BootROM."""
+"""Check DWC3 commands, DMA events and IRQs on RK3588 or RK3539."""
 import subprocess
 import sys
 
 qemu = sys.argv[1] if len(sys.argv) > 1 else "build/qemu/qemu-system-aarch64"
+machine = sys.argv[2] if len(sys.argv) > 2 else "rk3588"
+if machine not in ("rk3588", "rk3539"):
+    raise SystemExit("machine must be rk3588 or rk3539")
 proc = subprocess.Popen(
-    [qemu, "-M", "rk3588", "-S", "-display", "none", "-serial", "none",
+    [qemu, "-M", machine, "-S", "-display", "none", "-serial", "none",
      "-monitor", "none", "-qtest", "stdio", "-qtest-log", "/dev/null"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     text=True)
@@ -24,9 +27,9 @@ def qtest(command):
     return response[2:].strip()
 
 try:
-    qtest("irq_intercept_in /machine/unattached/device[8]")
-    for base in (0xfc000000, 0xfcd00000):
-        irq = 220 if base == 0xfc000000 else 222
+    qtest(f"irq_intercept_in /machine/unattached/device[{1 if machine == 'rk3539' else 8}]")
+    for base in ((0xfc000000,) if machine == 'rk3539' else (0xfc000000, 0xfcd00000)):
+        irq = 201 if machine == 'rk3539' else (220 if base == 0xfc000000 else 222)
         dctl, dsts = base + 0xc704, base + 0xc70c
         for run in (0, 1, 0):
             qtest(f"writel {dctl:#x} {run << 31:#x}")

@@ -11,6 +11,10 @@
  */
 void rk3588_create_stub_regions(MemoryRegion *sysmem, DeviceState *gic);
 
+/* Shared experimental DWC3 device-mode model; IRQ is a GIC SPI input. */
+void rk_dwc3_create_otg(MemoryRegion *sysmem, hwaddr base, hwaddr size,
+                        qemu_irq irq);
+
 /*
  * Set by rk3588.c when -bios carries a TF-A (BL31) ELF.  Gates the
  * ATF-only shutdown/reset hooks so the ./rk firmware paths keep their

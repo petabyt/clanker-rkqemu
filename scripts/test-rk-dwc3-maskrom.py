@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 qemu = sys.argv[1] if len(sys.argv) > 1 else "build/qemu/qemu-system-aarch64"
@@ -20,17 +21,41 @@ firmware = sys.argv[2] if len(sys.argv) > 2 else "build/dwc3-maskrom-harness.bin
 stage2 = sys.argv[3] if len(sys.argv) > 3 else None
 bench = sys.argv[4] if len(sys.argv) > 4 else None
 boot = bench if bench and bench.startswith("boot-") else None
+address_test = bool(boot and boot.startswith("boot-address"))
+sram_linux = boot == "boot-address-linux"
+integrated = bool(boot and boot.startswith("boot-address-integrated"))
+rockchip_desktop = boot == "boot-address-integrated-rockchip-desktop"
+integrated_desktop = boot == "boot-address-integrated-desktop" or rockchip_desktop
+integrated_full = boot == "boot-address-integrated-linux" or integrated_desktop
+interactive = os.environ.get("RK_DESKTOP_INTERACTIVE") == "1"
+desktop_input = interactive or os.environ.get("RK_DESKTOP_INPUT") == "1"
+portrait = os.environ.get("RK_DESKTOP_PORTRAIT") == "1"
 ep0_resident = boot == "boot-ep0-tinycore-resident"
 ep0_rk = boot == "boot-ep0-tinycore-rk"
 ep0_linux = boot == "boot-ep0-tinycore" or ep0_resident or ep0_rk
 if boot:
     bench = None
-tmp = tempfile.TemporaryDirectory(prefix="dwc3-guest-", dir="/tmp/opencode")
+tmp = tempfile.TemporaryDirectory(prefix="dwc3-guest-")
 sock_path = tmp.name + "/qmp"
 trace = Path(tmp.name) / "reset.trace"
 trace_args = ["-trace", "enable=memory_region_ops_write", "-D", str(trace)] if bench else []
 serial = Path(tmp.name) / "serial"
 linux_args = []
+if boot in ("boot-address-rk", "boot-address-sram", "boot-address-linux") or integrated:
+    firmware_addr = 0xff080000 if boot != "boot-address-rk" else 0
+    linux_args += ["-device", f"loader,file={sys.argv[5]},addr={firmware_addr:#x},force-raw=on"]
+if sram_linux:
+    kernel, dtb, initrd = map(Path, sys.argv[7:10])
+    header = kernel.read_bytes()[:64]
+    if len(header) != 64 or header[56:60] != b'ARM\x64':
+        raise ValueError("not an ARM64 Image")
+    offset, size, flags = struct.unpack_from('<QQQ', header, 8)
+    if offset or flags & 1 or not kernel.stat().st_size <= size <= 0x02000000:
+        raise ValueError("kernel does not fit the fixed QEMU slot")
+    if dtb.stat().st_size > 0x200000 or initrd.stat().st_size > 0x1000000:
+        raise ValueError("DTB or initramfs exceeds QEMU slot")
+    for image, addr in ((kernel, 0x06000000), (dtb, 0x09000000), (initrd, 0x08000000)):
+        linux_args += ["-device", f"loader,file={image},addr={addr:#x},force-raw=on"]
 if boot == "boot-linux":
     linux = Path("linux/linux-7.2.9")
     kernel = linux / "arch/arm64/boot/Image"
@@ -62,14 +87,31 @@ if boot == "boot-linux":
 
 proc = subprocess.Popen(
     [qemu, "-M", "rk3588,sram-boot=on,maskrom-test=on", "-bios", firmware, "-S",
-     "-device", "loader,file=private/rk3588_bootrom.bin,addr=0xffff0000,force-raw=on", "-display", "none",
-     "-serial", f"file:{serial}" if boot else "none", "-monitor", "none",
+     "-device", "loader,file=private/rk3588_bootrom.bin,addr=0xffff0000,force-raw=on", "-display", os.environ.get("RK_DESKTOP_DISPLAY", "gtk") if interactive else "none",
+     "-serial", f"file:{serial}" if boot else "none", "-parallel", "none", "-monitor", "none",
      "-qtest", "stdio", "-qtest-log", "/dev/null",
      "-qmp", f"unix:{sock_path},server=on,wait=off",
-     "-device", "rk3588-otg-gadget,bus=usb-a.0,port=1", *trace_args,
-     *(["-m", "4G" if ep0_rk else "1G", "-smp", "1", "-action", "watchdog=reset"] if boot else []), *linux_args],
+     "-device", "rk3588-otg-gadget,bus=usb-a.0,port=1", *(["-device", "usb-mouse,bus=menu-usb.0,port=1.2"] if desktop_input else []), *trace_args,
+     *(["-m", "4G" if ep0_rk or boot in ("boot-address-rk", "boot-address-sram", "boot-address-linux") or integrated else "1G", "-smp", "1", "-action", "watchdog=reset"] if boot else []), *linux_args],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     text=True)
+
+serial_stop = threading.Event()
+if interactive:
+    def forward_serial():
+        pos = 0
+        while not serial_stop.wait(0.05):
+            if serial.exists():
+                with serial.open('rb') as f:
+                    f.seek(pos)
+                    data = f.read()
+                    pos = f.tell()
+                if data:
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+
+    serial_thread = threading.Thread(target=forward_serial, daemon=True)
+    serial_thread.start()
 
 def qtest(command):
     proc.stdin.write(command + "\n")
@@ -111,7 +153,7 @@ def wait_for(test, what, timeout=10):
         time.sleep(0.001)
 
 def event_done(base, pointer, code=1):
-    if ep0_linux:
+    if ep0_linux or integrated_full:
         # Consume events as they arrive so the full upload can wrap the ring.
         global event_index
         while True:
@@ -385,7 +427,7 @@ try:
         if bench:
             expected_desc = expected_desc[:12] + b'\x01' + expected_desc[13:]
         elif boot:
-            expected_desc = expected_desc[:12] + b'\x02' + expected_desc[13:]
+            expected_desc = expected_desc[:12] + (b'\x03' if address_test else b'\x02') + expected_desc[13:]
         for length in (8, 18):
             assert transport.device_descriptor(length) == expected_desc[:length]
         print("PASS: live device descriptor on the inherited session, with the expected bcdDevice")
@@ -408,11 +450,18 @@ try:
         write(db, 0)
         wait_for(lambda: event_done(event, cmd + 32), "configure bulk endpoints")
         rings = {3: bulk_ring, 4: bulk_ring + 4096}
+        ring_base = dict(rings)
+        ring_cycle = {3: 1, 4: 1}
 
         def bulk_td(dci, n, addr=bulk_buf):
             trb = rings[dci]
             rings[dci] += 16
-            words(trb, [addr, 0, n, (1 << 10) | (1 << 5) | 1])
+            cycle = ring_cycle[dci]
+            words(trb, [addr, 0, n, (1 << 10) | (1 << 5) | cycle])
+            if integrated_full and rings[dci] == ring_base[dci] + 4080:
+                words(rings[dci], [ring_base[dci], 0, 0, (6 << 10) | 2 | cycle])
+                rings[dci] = ring_base[dci]
+                ring_cycle[dci] ^= 1
             write(db + 4, dci)
             wait_for(lambda: event_done(event, trb), f"bulk DCI {dci}")
 
@@ -421,27 +470,56 @@ try:
             assert read(bulk_buf) == int.from_bytes(b'RKB1', 'little')
             assert read(bulk_buf + 4) == status
 
-        def begin(n, crc, flags=0):
+        def begin(n, crc, flags=0, address=None):
             transport.wait_setup()
             words(host_buf, [n, (flags << 16) | ((crc & 255) << 8) | (crc >> 8)])
+            length, version = (16, 2) if address is not None else (8, 1)
+            if address is not None:
+                words(host_buf + 8, [address & 0xffffffff, address >> 32])
             off = transport.off
-            words(ep_ring + off, [0x00010c40, 0x00080473, 8, 0x20841,
-                                  host_buf, 0, 8, 0x0c01, 0, 0, 0, 0x11021])
+            words(ep_ring + off, [(version << 16) | 0x0c40, (length << 16) | 0x0473, 8, 0x20841,
+                                  host_buf, 0, length, 0x0c01, 0, 0, 0, 0x11021])
             write(db + 4, 1)
             wait_for(lambda: event_done(event, ep_ring + off + 32), "bulk BEGIN")
             transport.off += 48
 
         if boot:
             wdt, marker = 0xfeaf0000, 0xff0c0010
-            assert read(wdt) & 1 and read(wdt + 8), "watchdog not armed before BEGIN"
-            if boot == "boot-linux":
+            if not (sram_linux or integrated):
+                assert read(wdt) & 1 and read(wdt + 8), "watchdog not armed before BEGIN"
+            if boot in ("boot-address-rk", "boot-address-sram", "boot-address-linux") or integrated:
+                data = Path(sys.argv[6]).read_bytes()
+            elif boot == "boot-linux":
                 data = Path(sys.argv[5]).read_bytes()
                 assert 4 <= len(data) <= 512
                 data = data.ljust(65536 + 513, b'\0')  # Also exercise chunked CRC.
             else:
                 # Record entry, then park the CPU in WFE without feeding WDT.
                 data = code[:-4] + struct.pack("<II", 0xd503205f, 0x17ffffff)
-            begin(len(data), binascii.crc_hqx(data, 0xffff))
+            if boot == "boot-address-cross":
+                data = data.ljust(513, b'\0')
+            addresses = {"boot-address": 0x04000000,
+                         "boot-address-rk": 0x04000000,
+                         "boot-address-sram": 0x04000000,
+                         "boot-address-linux": 0x04000000,
+                         "boot-address-integrated": 0x04000000,
+                         "boot-address-integrated-linux": 0x04000000,
+                         "boot-address-integrated-desktop": 0x04000000,
+                         "boot-address-integrated-rockchip-desktop": 0x04000000,
+                         "boot-address-bad-crc": 0x04000000,
+                         "boot-address-low": 0,
+                         "boot-address-unaligned": 0x04000001,
+                         "boot-address-end": 0x08000000,
+                         "boot-address-cross": 0x07fffe00,
+                         "boot-address-overflow": 0xfffffffffffffe00}
+            address = addresses.get(boot)
+            crc = binascii.crc_hqx(data, 0xffff) ^ (boot == "boot-address-bad-crc")
+            begin(len(data), crc, address=address)
+            if address_test and boot not in ("boot-address", "boot-address-rk", "boot-address-sram", "boot-address-linux", "boot-address-integrated", "boot-address-integrated-linux", "boot-address-integrated-desktop", "boot-address-integrated-rockchip-desktop", "boot-address-bad-crc"):
+                reply(3)
+                assert read(marker) == 0, "invalid address executed"
+                print(f"PASS: rejected {boot} before receiving data")
+                sys.exit(0)
             reply(1)
             if boot != "boot-idle":
                 for offset in range(0, len(data), 65536):
@@ -454,10 +532,132 @@ try:
                         bulk_td(4, len(block) - n, bulk_buf + n)
                 wait_for(lambda: read(read(0xfc00c834) + 12) & 1, "final result armed")
                 assert read(marker) == 0 and read(0xfc00c704) & (1 << 31)
-                reply(2)
+                reply(5 if boot == "boot-address-bad-crc" else 2)
+                if boot == "boot-address-bad-crc":
+                    assert read(marker) == 0, "bad CRC image executed"
+                    print("PASS: bad CRC image was not executed")
+                    sys.exit(0)
                 wait_for(lambda: read(0xfc00c70c) & (1 << 22), "DWC3 halt after DONE")
-                if boot == "boot-hang":
+                if sram_linux:
+                    wait_for(lambda: b"INIT-OK" in serial.read_bytes(), "Linux /init", 120)
+                    output = serial.read_bytes()
+                    assert b"FAST-SHIM: entering Linux" in output and b"Kernel panic" not in output, output
+                    print("PASS: SRAM rk -> OTG shim -> preloaded Linux -> INIT-OK")
+                    sys.exit(0)
+                if integrated_full:
+                    expected = b"ALIVE xdesktop=1 flwm=1 Xfbdev=1" if integrated_desktop else b"INIT-OK"
+                    wait_for(lambda: expected in serial.read_bytes(), "OTG-loaded desktop" if integrated_desktop else "OTG-loaded Linux /init", 120)
+                    output = serial.read_bytes()
+                    assert b"RK OTG: receiver running in SRAM" in output
+                    assert b"FAST-SHIM: entering Linux" in output and b"Kernel panic" not in output, output
+                    if integrated_desktop:
+                        assert b"X-OK" in output and b"DESKTOP-OK" in output
+                        assert b"X-FAILED" not in output and b"SHELL-ONLY" not in output
+                        assert b'console [tty1] enabled' in output, "tty1 console was not enabled"
+                        assert b'Console: switching to colour frame buffer device' in output, "fbcon was not attached"
+                        print("PASS: tty1 console enabled and attached to the framebuffer")
+                        if desktop_input:
+                            wait_for(lambda: b"QEMU USB Mouse" in serial.read_bytes() and
+                                     b"QEMU USB Keyboard" in serial.read_bytes(),
+                                     "USB keyboard and mouse enumeration", 30)
+                            print("PASS: USB keyboard and mouse enumerated")
+                        if portrait:
+                            wait_for(lambda: b"XTERM-OK: shell started" in serial.read_bytes(),
+                                     "xterm shell", 30)
+                            print("PASS: xterm launched an interactive shell")
+                            time.sleep(2)
+                        ppm = Path(tmp.name) / "desktop.ppm"
+                        request = {"execute": "screendump", "arguments": {"filename": str(ppm), "device": "hdmi"}}
+                        stream.write((json.dumps(request) + "\n").encode())
+                        while True:
+                            response = json.loads(stream.readline())
+                            if "error" in response:
+                                raise RuntimeError(f"screendump failed: {response}")
+                            if "return" in response:
+                                break
+                        import re
+                        pixels = ppm.read_bytes()
+                        if os.environ.get("RK_DESKTOP_SCREENSHOT"):
+                            Path(os.environ["RK_DESKTOP_SCREENSHOT"]).write_bytes(pixels)
+                        header = re.match(rb'P6\s+(\d+)\s+(\d+)\s+255\s', pixels)
+                        dimensions = (1920, 1080) if portrait else ((1024, 768) if rockchip_desktop else (1920, 1080))
+                        assert header and (int(header[1]), int(header[2])) == dimensions, pixels[:80]
+                        data = pixels[header.end():]
+                        assert len(data) == dimensions[0] * dimensions[1] * 3
+                        min_white = 100 if portrait else 1000
+                        assert data.count(bytes.fromhex('1e6fb3')) > 10000 and data.count(b'\xff\xff\xff') > min_white, (
+                            f"desktop colors missing: background={data.count(bytes.fromhex('1e6fb3'))} "
+                            f"white={data.count(bytes.fromhex('ffffff'))}; "
+                            f"serial={output[-6000:]!r}")
+                        if portrait:
+                            hello = b''.join(data[(y * dimensions[0] + 130) * 3:
+                                                  (y * dimensions[0] + 580) * 3]
+                                             for y in range(150, 270))
+                            assert hello.count(b'\x00\x00\x00') > 100, "hello window text missing"
+                            print("PASS: hello window text rendered")
+                            # The xterm's dark client area must contain rendered
+                            # light glyphs, not merely a blank window rectangle.
+                            terminal = b''.join(data[(y * dimensions[0] + 705) * 3:
+                                                     (y * dimensions[0] + 1360) * 3]
+                                                for y in range(135, 260))
+                            assert terminal.count(b'\xff\xff\xff') > 100, "xterm text missing"
+                            print("PASS: xterm prompt text rendered")
+                        if portrait and desktop_input and not interactive:
+                            def qmp_command(name, arguments):
+                                stream.write((json.dumps({"execute": name, "arguments": arguments}) + "\n").encode())
+                                while True:
+                                    response = json.loads(stream.readline())
+                                    if "error" in response:
+                                        raise RuntimeError(f"{name}: {response['error']}")
+                                    if "return" in response:
+                                        return
+
+                            # Pointer starts at screen centre: move into xterm,
+                            # click to focus, and type a shell-to-UART marker.
+                            qmp_command("input-send-event", {"events": [
+                                {"type": "rel", "data": {"axis": "x", "value": -100}},
+                                {"type": "rel", "data": {"axis": "y", "value": -300}},
+                            ]})
+                            time.sleep(0.3)
+                            for down in (True, False):
+                                qmp_command("input-send-event", {"events": [
+                                    {"type": "btn", "data": {"button": "left", "down": down}},
+                                ]})
+                                time.sleep(0.15)
+                            keys = ["e", "c", "h", "o", "spc", "k", "b", "d", "o", "k",
+                                    "spc", "shift-dot", "spc", "slash", "d", "e", "v", "slash",
+                                    "k", "m", "s", "g", "ret"]
+                            for key in keys:
+                                qmp_command("human-monitor-command", {"command-line": f"sendkey {key} 50"})
+                                time.sleep(0.12)
+                            wait_for(lambda: b"kbdok" in serial.read_bytes(), "xterm keyboard input", 20)
+                            print("PASS: mouse focus and keyboard command reached xterm shell")
+                        print("X-OK / DESKTOP-OK / desktop processes alive")
+                        print(f"PASS: {dimensions[0]}x{dimensions[1]} screendump contains desktop background and window")
+                    print("RK OTG: receiver running in SRAM")
+                    print("FAST-SHIM: entering Linux")
+                    print("INIT-OK")
+                    print("PASS: SRAM rk loaded complete Linux FuPayload over OTG -> INIT-OK")
+                    if interactive:
+                        print("Close the QEMU window to exit.", flush=True)
+                        proc.wait()
+                    sys.exit(0)
+                if boot in ("boot-address-rk", "boot-address-sram", "boot-address-integrated"):
+                    expected = (b"RECEIVED-PAYLOAD: EL2 PSCI 1.0 SRAM VECTORS STACK TABLES OK"
+                                if boot in ("boot-address-sram", "boot-address-integrated") else b"RECEIVED-PAYLOAD: EL2 PSCI 1.0 OK")
+                    wait_for(lambda: expected in serial.read_bytes(),
+                             "rk EL2 payload and PSCI", 60)
+                    assert bytes.fromhex(qtest(f"read {address:#x} {len(data)}")[2:]) == data
+                    if integrated:
+                        assert b"RK OTG: receiver running in SRAM" in serial.read_bytes()
+                    print(expected.decode())
+                    print(f"PASS: {boot} received FuPayload entered at EL2 and called rk PSCI over SMC")
+                    sys.exit(0)
+                if boot in ("boot-hang", "boot-address"):
                     wait_for(lambda: read(marker) == 0x1234, "verified bulk payload entry")
+                if boot == "boot-address":
+                    assert bytes.fromhex(qtest(f"read {address:#x} {len(data)}")[2:]) == data
+                    print(f"PASS: verified payload executed from requested physical address {address:#x}")
 
             # Require actual QMP watchdog and reset events, not just an MMIO
             # write or a stopped CPU. The reset boots the harness, not full ROM.
@@ -642,6 +842,9 @@ try:
 finally:
     proc.terminate()
     proc.wait(timeout=10)
+    serial_stop.set()
+    if interactive:
+        serial_thread.join(timeout=2)
     if ep0_rk and len(sys.argv) > 6 and serial.exists():
         Path(sys.argv[6]).write_bytes(serial.read_bytes())
     tmp.cleanup()

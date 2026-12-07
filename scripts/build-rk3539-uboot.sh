@@ -41,7 +41,32 @@ case ${1:-} in
         # scripts/config's sed replacement treats '&' as a backreference.
         printf 'CONFIG_BOOTCOMMAND="%s"\n' "$bootcmd" >> "$tmp/out/.config"
         ;;
-    *) echo 'usage: build-rk3539-uboot.sh [--rootfs|--android32]' >&2; exit 2 ;;
+    --ram-fit|--ram-arm32)
+        # QEMU diagnostic only: never enumerate storage or fall back to it.
+        out=${RK3539_UBOOT_OUT:-$out/ram-fit}
+        # Reserve the qtest xHCI rings in U-Boot's own control tree too.
+        sed '/\/dts-v1\/;/a /memreserve/ 0x20000000 0x100000;\n/memreserve/ 0x710000 0x2000;' \
+            "$root/scripts/rk3539-uboot.dts" > "$tmp/out/ram-fit.dts"
+        dtc -I dts -O dtb -o "$tmp/out/rk3539.dtb" "$tmp/out/ram-fit.dts"
+        mem_limit=${RK3539_RAM_LIMIT_MB:-1008}
+        case $mem_limit in ''|*[!0-9]*) echo 'Invalid RK3539_RAM_LIMIT_MB' >&2; exit 2;; esac
+        bootargs=${RK3539_BOOTARGS:-"rdinit=/init initramfs_async=0 maxcpus=1 cpuidle.off=1 clk_ignore_unused earlycon=uart8250,mmio32,0xfdc50000 console=ttyS0,115200 video=HDMI-A-1:3840x2160@30 mem=${mem_limit}M"}
+        case $bootargs in *[!a-zA-Z0-9_=,:./@+\ -]*|'') echo 'Invalid RK3539_BOOTARGS' >&2; exit 2;; esac
+        bootcmd="setenv bootargs $bootargs; bootm 0x10000000"
+        "$tmp/src/scripts/config" --file "$tmp/out/.config" \
+            --disable MMC --disable DM_MMC --disable CMD_MMC --disable CMD_PART \
+            --set-val BOOTDELAY 0 --enable USE_BOOTCOMMAND --undefine BOOTCOMMAND
+        if [ "$1" = --ram-arm32 ]; then
+            "$tmp/src/scripts/config" --file "$tmp/out/.config" --enable ARMV8_SWITCH_TO_EL1 \
+                --set-val BAUDRATE 1500000
+            fdtput -t s "$tmp/out/rk3539.dtb" /chosen stdout-path 'serial0:1500000n8'
+            initramfs_size=${RK3539_INITRAMFS_HEX_SIZE:?set RK3539_INITRAMFS_HEX_SIZE}
+            case $initramfs_size in *[!0-9a-fA-F]*|'') echo 'Invalid initramfs size' >&2; exit 2;; esac
+            bootcmd="setenv bootargs $bootargs; bootz 0x10000800 0x07000000:$initramfs_size 0x0a100000"
+        fi
+        printf 'CONFIG_BOOTCOMMAND="%s"\n' "$bootcmd" >> "$tmp/out/.config"
+        ;;
+    *) echo 'usage: build-rk3539-uboot.sh [--rootfs|--android32|--ram-fit|--ram-arm32]' >&2; exit 2 ;;
 esac
 
 # QEMU virt's cached low-memory map does not describe RK3539.
@@ -49,7 +74,7 @@ python3 - "$tmp/src" "${1:-}" <<'PY'
 from pathlib import Path
 import sys
 src = Path(sys.argv[1])
-if sys.argv[2] == '--android32':
+if sys.argv[2] in ('--android32', '--ram-arm32'):
     # bootz uses an ARM zImage; without this flag the ARM64 boot path
     # interprets its first AArch32 instruction in AArch64 state.
     p = src / 'cmd/bootz.c'

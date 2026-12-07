@@ -246,6 +246,35 @@ test-rk3539-hdmi: qemu build-rk3539-rootfs build/rk3539/kms build/rk3539/kms-xbg
 	python3 scripts/test-rk3539-vop.py --qemu $(QEMU_BIN) --probe build/rk3539/kms
 	python3 scripts/test-rk3539-vop.py --qemu $(QEMU_BIN) --probe build/rk3539/kms-xbgr
 
+.PHONY: test-rk3539-hdmi-demo appimage-rk3539-hdmi-demo
+test-rk3539-hdmi-demo: qemu
+	$(MAKE) -C futo-bootloader/rk rk3539-hdmi-code472
+	python3 scripts/test-rk3539-hdmi-demo.py --qemu $(QEMU_BIN)
+	python3 scripts/test-rk3539-hdmi-demo.py --qemu $(QEMU_BIN) \
+		--image build/rk3539/hdmi-demo/rk3539-hdmi-code472.bin --load-address 0x3000000 --led
+
+RK3539_DEMO_APPIMAGE ?= rk3539-hdmi-demo-x86_64.AppImage
+appimage-rk3539-hdmi-demo: test-rk3539-hdmi-demo
+ifneq ($(strip $(RK3539_RKBIN)),)
+	$(MAKE) -C futo-bootloader/rk rk3539-hdmi-stick-loader RK3539_RKBIN="$(abspath $(RK3539_RKBIN))"
+endif
+	@set -eu; out="$(RK3539_DEMO_APPIMAGE)"; test ! -e "$$out"; \
+	appdir=$$(mktemp -d "$(BUILD_DIR)/rk3539-hdmi-demo.AppDir.XXXXXX"); \
+	mkdir -p "$$appdir/usr/bin"; \
+	ln -s qemu-system-aarch64 "$$appdir/usr/bin/rk3539-hdmi-demo"; \
+	APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 linuxdeploy --appdir "$$appdir" \
+		-e "$(QEMU_BIN)" -d packaging/rk3539-hdmi-demo.desktop -i "$(APPIMG_ICON)"; \
+	mkdir -p "$$appdir/usr/share/qemu"; \
+	cp -a "$(QEMU_DIR)/pc-bios/." "$$appdir/usr/share/qemu/"; \
+	cp build/rk3539/hdmi-demo/rk3539-hdmi-demo.bin "$$appdir/usr/share/qemu/"; \
+	if [ -n "$(RK3539_RKBIN)" ]; then \
+		cp build/rk3539/hdmi-demo/rk3539-hdmi-stick-loader.bin \
+			futo-bootloader/rk/tools/run-rk3539-maskrom.py "$$appdir/usr/share/qemu/"; \
+	fi; \
+	if [ -L "$$appdir/AppRun" ]; then unlink "$$appdir/AppRun"; fi; \
+	install -m 755 packaging/rk3539-hdmi-demo-run "$$appdir/AppRun"; \
+	APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 appimagetool "$$appdir" "$$out"
+
 test-pcie-config: qemu
 	python3 scripts/test-rk-pcie-its.py --qemu $(QEMU_BIN)
 	python3 scripts/test-rk-pcie-config.py --qemu $(QEMU_BIN)

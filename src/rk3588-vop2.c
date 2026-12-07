@@ -152,22 +152,25 @@ static void rk_vop2_frame_tick(void *opaque)
 }
 
 bool rk3538_vop_scanout(RkVop2State *s, uint32_t *addr, uint32_t *pitch,
-                        uint32_t *width, uint32_t *height, bool *rb_swap)
+                        uint32_t *width, uint32_t *height,
+                        uint32_t *dst_width, uint32_t *dst_height, bool *rb_swap)
 {
     uint32_t ctl = s->scanout[0];
     uint32_t act = s->scanout[(RK3538_ESMART0_ACT - RK3538_ESMART0_CTRL) / 4];
     uint32_t dsp = s->scanout[(RK3538_ESMART0_DSP - RK3538_ESMART0_CTRL) / 4];
     uint32_t pos = s->scanout[(RK3538_ESMART0_POS - RK3538_ESMART0_CTRL) / 4];
 
-    /* ESmart0, linear 32-bit RGB, unscaled, starting at (0, 0). */
+    /* ESmart0, linear 32-bit RGB, starting at (0, 0). */
     if ((s->regs[VOP2_VP_CTRL(0) / 4] & VP_DSP_CTRL_STANDBY) ||
-        !(ctl & 1) || (ctl & 0x3e) || act != dsp || pos) {
+        !(ctl & 1) || (ctl & 0x3e) || pos) {
         return false;
     }
     *addr = s->scanout[(RK3538_ESMART0_MST - RK3538_ESMART0_CTRL) / 4];
     *pitch = 4 * (s->scanout[(RK3538_ESMART0_VIR - RK3538_ESMART0_CTRL) / 4] & 0xffff);
     *width = (act & 0x1fff) + 1;
     *height = ((act >> 16) & 0x1fff) + 1;
+    *dst_width = (dsp & 0x1fff) + 1;
+    *dst_height = ((dsp >> 16) & 0x1fff) + 1;
     *rb_swap = !!(ctl & (1 << 14));
     return true;
 }

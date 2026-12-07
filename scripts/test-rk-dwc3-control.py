@@ -5,11 +5,17 @@ import sys
 import time
 
 qemu = sys.argv[1] if len(sys.argv) > 1 else "build/qemu/qemu-system-aarch64"
+machine = sys.argv[2] if len(sys.argv) > 2 else "rk3588"
+if machine not in ("rk3588", "rk3539"):
+    raise SystemExit("machine must be rk3588 or rk3539")
+platform = (["-M", "rk3539,dwc3-test-host=on"] if machine == "rk3539" else
+            ["-M", "rk3588,sram-boot=on", "-bios", "futo-bootloader/build/usb-poc/menu.bin"])
+bus = "rk3539-test-usb.0" if machine == "rk3539" else "usb-a.0"
 proc = subprocess.Popen(
-    [qemu, "-M", "rk3588,sram-boot=on", "-bios", "futo-bootloader/build/usb-poc/menu.bin",
+    [qemu, *platform,
      "-S", "-display", "none", "-serial", "none", "-monitor", "none",
      "-qtest", "stdio", "-qtest-log", "/dev/null",
-     "-device", "rk3588-otg-gadget,bus=usb-a.0,port=1"],
+     "-device", f"rk3588-otg-gadget,bus={bus},port=1"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     text=True)
 
@@ -51,7 +57,8 @@ def wait_xhci_event(base, pointer, code=1):
     raise RuntimeError(f"timeout waiting for xHCI event {pointer:#x}: {entries}")
 
 try:
-    op, rt, db = 0xfc400020, 0xfc401000, 0xfc402000
+    op, rt, db = ((0x200000040, 0x200001000, 0x200002000) if machine == "rk3539"
+                  else (0xfc400020, 0xfc401000, 0xfc402000))
     cmd, event, erst, dcbaa = 0x1026000, 0x1024000, 0x1025000, 0x1027000
     inp, output, ep_ring = 0x1028000, 0x1029000, 0x102a000
     trb, setup_buf, status_trb = 0x1030000, 0x1031000, 0x1030020

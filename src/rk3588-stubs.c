@@ -529,45 +529,9 @@ static void rk_stub_poweroff_write(hwaddr off, uint64_t value)
  *      mmio_write_32(CRU_BASE + CRU_GLB_SRST_FST, GLB_SRST_FST_CFG_VAL);
  *      -- CRU offset 0xc08, value 0xfdb9 --  then parks in WFI.
  */
-/*
- * P19 media power-domain rejection (user decision "reject with pd").
- *
- * rockchip-pm-domain's own probe must see every domain ON: pm_genpd_init()
- * computes start_off = !is_on() and pm_genpd_add_subdomain() then returns
- * -EINVAL for the vdpu->av1 edge (the B3 note below), which rolls the whole
- * driver back and, worse, leaves genpd half-registered for genpd_debug_init()
- * to dereference (kernel Oops, PID 1 panic - observed).  So the reject is
- * armed, never static:
- *
- *   rk_pd_pwr_seen      set when rockchip-pm-domain writes a power-control
- *                       register (0x814c..) - i.e. its probe is running.
- *                       Firmware (TF-A/u-boot/EDK2) runs before that, so a
- *                       firmware write can never arm anything.
- *   rk_pd_media_armed   per repair-status bit: report this domain OFF from
- *                       now on.  Sources, both safe by construction:
- *                         - a power-off pattern write of that domain's own
- *                           pwr mask (probe only writes npu/gpu/vcodec
- *                           masks 1/2/4; the media masks 0x100/0x200/0x400
- *                           are only written by rockchip-pm-domain after
- *                           probe, e.g. genpd "Disabling unused"), or
- *                         - the rga driver's own SRST writes: rga_parse_dt()
- *                           (probe line 783) asserts+deasserts the rga2
- *                           resets (ids 368..370 = bits 0..2 of CRU
- *                           SOFTRST bank 23 @0xa5c) *before* its
- *                           pm_runtime_resume_and_get() - and rga cannot
- *                           probe before the pm-domain provider exists.
- *   Result: rga's first power-on poll fails after 10 ms with
- *   "failed to set domain 'vdpu' on" (-ETIMEDOUT) and its probe aborts;
- *   codecs that only power on at open() fail there instead.  The three
- *   domains' power-off short-circuits silently once armed.
- */
-static bool rk_pd_pwr_seen;
-static uint32_t rk_pd_media_armed;
-/* SDMMC domain and its separately controlled memory reset (RK3588 PMU2). */
-static bool rk_pd_sdmmc_off;
-static bool rk_pd_sdmmc_mem_off;
-static bool rk_pd_vdec0_off;
-static bool rk_pd_vdec0_mem_off;
+/* PMU2 power and memory control words, using hiword write masks. */
+static uint32_t rk_pd_power[2];
+static uint32_t rk_pd_memory[2];
 
 static void rk_stub_atf_poweroff_write(hwaddr off, uint64_t value)
 {
@@ -581,19 +545,7 @@ static void rk_stub_atf_reset_write(hwaddr off, uint64_t value)
     if (rk3588_atf_mode && off == 0xc08 && value == 0xfdb9) {
         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
     }
-    /*
-     * SOFTRST register 45 @0xab4 (base RK3588_SOFTRST_CON(0) = 0xa00,
-     * bank 45 * 4): LUT ids 368/369/370 = rga2's ahb/axi/core resets ->
-     * bits 7/8/9 (rst-rk3588.c), written only by rga_parse_dt() inside
-     * rga_probe().  Arm vdpu's reject - but only once rockchip-pm-domain
-     * is demonstrably alive (rk_pd_pwr_seen), so a firmware-time write of
-     * the same bits cannot arm it before pm_genpd_init() has read the
-     * domain as on (that mismatch is what panics genpd_debug_init, see
-     * the state comment).
-     */
-    if (off == 0xab4 && rk_pd_pwr_seen && ((value >> 16) & 0x380)) {
-        rk_pd_media_armed |= 1u << 9;      /* vdpu repair-status bit */
-    }
+
 }
 
 /*
@@ -853,8 +805,9 @@ static void rk_pmu_suspend_arm(int cpu)
 
 void rk3588_pmu_suspend_reset(void)
 {
-    rk_pd_sdmmc_off = false;
-    rk_pd_sdmmc_mem_off = false;
+    memset(rk_pd_power, 0, sizeof(rk_pd_power));
+    memset(rk_pd_memory, 0, sizeof(rk_pd_memory));
+    memset(rk_pmu_idle_req, 0, sizeof(rk_pmu_idle_req));
     rk_pmu_suspend_mask = 0;
     if (rk_pmu_suspend_timer) {
         timer_del(rk_pmu_suspend_timer);
@@ -911,69 +864,17 @@ static void rk_stub_pmu_write(hwaddr off, uint64_t value)
             rk_pmu_idle_req[idx] = value;    /* plain regmap write */
         }
     }
-    /*
-     * Power-control registers: pwr_offset 0x14c + per-domain p_off (only
-     * 0x0 and 0x4 in rk3588_pm_domains[]), hiword-masked.  Any such write
-     * proves rockchip-pm-domain is running (firmware writes none), which
-     * unlocks the CRU arm path; a power-off pattern (data bits set under
-     * their own write-enable) additionally arms the domains whose pwr
-     * mask it carries:
-     *   gpu     pwr BIT(0)  -> repair BIT(1)   (panthor row)
-     *   rkvdec0 pwr BIT(8)  -> repair BIT(7), rkvdec1 BIT(9) -> BIT(8),
-     *   vdpu    pwr BIT(10) -> repair BIT(9).
-     * Probe writes the npu/gpu/vcodec masks; for gpu that is intentional
-     * and safe: gpu is a leaf domain (no nested power-domain child in the
-     * board DT), so arming it before pm_genpd_init only yields start_off
-     * with no add_subdomain edge to reject - and panthor's
-     * pm_runtime_resume_and_get then fails -ETIMEDOUT, aborting probe
-     * before any firmware request.  The media masks (8/9/10) are only
-     * written after probe (e.g. genpd "Disabling unused"), never during
-     * pm-genpd construction, so they cannot repeat the B3 panic.
-     */
-    if (off >= 0x814c && off < 0x81a0 && ((off - 0x814c) & 3) == 0) {
-        uint32_t data = value & 0xffff;
-        uint32_t wen = (value >> 16) & 0xffff;
+    /* Power and memory control: bit 1 requests power down. */
+    if (off == 0x814c || off == 0x8150 ||
+        off == 0x81a0 || off == 0x81a4) {
+        bool memory = off >= 0x81a0;
+        unsigned int index = (off - (memory ? 0x81a0 : 0x814c)) / 4;
+        uint32_t *state = memory ? rk_pd_memory : rk_pd_power;
+        uint32_t mask = (value >> 16) & 0xffff;
 
-        rk_pd_pwr_seen = true;
-        if (off == 0x8150 && (wen & (1u << 13))) {
-            rk_pd_sdmmc_off = data & (1u << 13);
-        }
-        if (rk3588_vdec0_power && off == 0x814c && (wen & (1u << 8))) {
-            rk_pd_vdec0_off = data & (1u << 8);
-        }
-        if (off == 0x814c && data && (data & wen)) {
-            if (data & 0x001) {
-                rk_pd_media_armed |= 1u << 1;   /* gpu (panthor row) */
-            }
-            if (!rk3588_vdec0_power && (data & 0x100)) {
-                rk_pd_media_armed |= 1u << 7;   /* rkvdec0 */
-            }
-            if (data & 0x200) {
-                rk_pd_media_armed |= 1u << 8;   /* rkvdec1 */
-            }
-            if (data & 0x400) {
-                rk_pd_media_armed |= 1u << 9;   /* vdpu */
-            }
-            if (data & 0x1000) {
-                rk_pd_media_armed |= 1u << 11;  /* av1 (hantro av1 dec) */
-            }
-        }
-    }
-    /* PMU2_MEM_PWR_CON1: hiword write-mask bit 13. */
-    if (off == 0x81a4 && (value & (1u << 29))) {
-        rk_pd_sdmmc_mem_off = value & (1u << 13);
-    }
-    /* VDEC0 MEM_PWR_CON0 uses the power-control bit, status uses bit 16. */
-    if (rk3588_vdec0_power && off == 0x81a0 && (value & (1u << 24))) {
-        rk_pd_vdec0_mem_off = value & (1u << 8);
+        state[index] = (state[index] & ~mask) | (value & mask);
     }
 }
-
-/* +0x8290 repair-status bits of the media power domains we can hold off
- * (rk3588_pm_domains[]: vdpu BIT(9), rkvdec0 BIT(7), rkvdec1 BIT(8)).
- * The live subset is rk_pd_media_armed - the macro keeps the mapping in
- * one place for the write-side arming code above. */
-#define RK_PD_MEDIA_OFF_MASK  ((1u << 9) | (1u << 7) | (1u << 8))
 
 static uint64_t rk_stub_pmu_read(uint32_t stored, hwaddr off)
 {
@@ -1004,71 +905,31 @@ static uint64_t rk_stub_pmu_read(uint32_t stored, hwaddr off)
 
         return stored | mirror | 0xf0000000u;
     }
-    /*
-     * Linux rockchip-pm-domains (drivers/pmdomain/rockchip/pm-domains.c,
-     * syscon window fd8d8000; offsets relative to fd8d0000 below): report
-     * every domain powered and every chain up, with no power model.
-     *   +0x8180 status   (1'b1 = off)          -> 0: all domains on
-     *   +0x81f0 chain status (1'b1 = up)       -> all chains up
-     *   +0x81f8 mem status  (1'b1 = off)       -> 0: all mem on
-     *   +0x8290 repair status (1'b1 = on)      -> all domains on
-     * power_on then short-circuits in rockchip_pd_power(); power_off
-     * polls fail after the 10 ms readx timeout and the domain stays on.
-     *
-     * B3 note: making power_off actually succeed (tracking pwr writes
-     * and reflecting them in status/repair reads) broke pm-genpd at
-     * probe: need_regulator domains (gpu/npu/vcodec) call
-     * rockchip_pd_power(pd, false) before pm_genpd_init; with a
-     * working power_off, is_on returns false and pm_genpd_init gets
-     * start_off=true, after which pm_genpd_add_subdomain() returns
-     * -EINVAL for the npu->nputop edge and the whole rockchip-pm-domain
-     * probe fails.  Deferred until a fix that keeps need_regulator
-     * domains "on" from genpd's perspective (e.g. skip pwr tracking
-     * for the probe-time write, or fix the genpd interaction).
-     *
-     * P19 media rejection (user decision "reject with pd"): the media IPs
-     * hang off three domains whose is_on() consults +0x8290
-     * (repair_status, 1'b1 = on):
-     *   vdpu     (21) r_status = BIT(9)  - rga + vpu121 + vepu121 x4
-     *   rkvdec0  (14) r_status = BIT(7)  - video-codec@fdc38000
-     *   rkvdec1  (15) r_status = BIT(8)  - video-codec@fdc40000
-     * The domains are held off only once rk_pd_media_armed says so (armed
-     * AFTER pm-genpd construction - see the state comment, arming during
-     * probe panics genpd_debug_init).  Once armed, every power-on poll
-     * fails after 10 ms ("failed to set domain '<x>' on", -ETIMEDOUT): a
-     * driver that powers on inside probe (rga does) aborts its probe
-     * instead of registering an idle /dev/video node, and codecs that
-     * power on at open() fail there instead - their drivers read no
-     * revision register, so a register-level -ENODEV trick does not
-     * exist.  Power-off short-circuits silently once armed (is_on is
-     * already false), and none of the three is a need_regulator domain,
-     * so the B3 probe-time power-off trap does not apply.  Their sibling
-     * iommu@ nodes only pm_runtime_enable() in probe, so the iommu stays
-     * available and consumers fail hard rather than defer forever.
-     */
+    /* Derive status fields from the two PMU2 control words. */
     if (off == 0x8180) {
-        return 0;
+        return (rk_pd_power[0] & 0x6) | ((rk_pd_power[1] & 0x100) << 16);
     }
     if (off == 0x81f8) {
-        return rk3588_vdec0_power && rk_pd_vdec0_mem_off ? 1u << 16 : 0;
+        return ((rk_pd_memory[0] & 0xfff8) << 8) |
+               ((rk_pd_memory[1] & 0x00ff) << 24);
     }
     if (off == 0x81f0) {
         return 0xffffffffu;
     }
     if (off == 0x81f4) {
-        /* SDMMC memory chain is up; resume may reset its powered memory. */
-        return stored | (1u << 5);
+        /* All modeled memory chains are ready for a reset. */
+        return 0xffffffffu;
     }
     if (off == 0x81fc) {
-        return (stored & ~(1u << 5)) |
-               (rk_pd_sdmmc_mem_off ? 1u << 5 : 0);
+        return (rk_pd_memory[1] >> 8) & 0x2f;
     }
     if (off == 0x8290) {
-        /* Armed media domains read as OFF (1'b1 = on here).  See the
-         * rk_pd_media_armed state comment for the arming rules. */
-        return 0xffffffffu & ~rk_pd_media_armed &
-               ~(rk3588_vdec0_power && rk_pd_vdec0_off ? 1u << 7 : 0) &
-               ~(rk_pd_sdmmc_off ? 1u << 26 : 0);
+        uint32_t off0 = ((rk_pd_power[0] & 1) << 1) |
+                        ((rk_pd_power[0] & 0xfff8) >> 1);
+        uint32_t off1 = ((rk_pd_power[1] & 0xff) << 15) |
+                        ((rk_pd_power[1] & 0xe00) << 14) |
+                        ((rk_pd_power[1] & 0x2000) << 13);
+        return 0xffffffffu & ~(off0 | off1);
     }
     return stored;
 }
@@ -2209,6 +2070,29 @@ static const RkStubBlock rk_stub_blocks[] = {
     { .name = "qos-c", .base = 0xfdf70000, .size = 0x3000 },
     { .name = "qos-d", .base = 0xfdf80000, .size = 0x3000 },
 };
+
+void rk_dwc3_create_otg(MemoryRegion *sysmem, hwaddr base, hwaddr size,
+                        qemu_irq irq)
+{
+    MemoryRegion *mr = g_new(MemoryRegion, 1);
+    RkStub *s = g_new0(RkStub, 1);
+
+    assert(size >= 0x10000);
+    assert(!rk3588_otg_stub);
+    s->regs = g_new0(uint32_t, size / 4);
+    for (unsigned i = 0; i < ARRAY_SIZE(rk_dwc3_reset_vals); i++) {
+        s->regs[rk_dwc3_reset_vals[i].off / 4] = rk_dwc3_reset_vals[i].val;
+    }
+    s->read_hook2 = rk_stub_dwc3_read2;
+    s->dwc3_status_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                        rk_stub_dwc3_status_complete, s);
+    s->dwc3_irq = irq;
+    qemu_register_reset(rk_stub_dwc3_reset, s);
+    rk3588_otg_stub = s;
+    memory_region_init_io(mr, OBJECT(sysmem), &rk_stub_ops, s,
+                          "rk-dwc3-otg", size);
+    memory_region_add_subregion(sysmem, base, mr);
+}
 
 void rk3588_create_stub_regions(MemoryRegion *sysmem, DeviceState *gic)
 {

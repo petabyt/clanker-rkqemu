@@ -23,7 +23,7 @@ index 4445f16..3c86624 100644
      bool
      default y
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index bcc068d..3005a9e 100644
+index bcc068d..4c719ec 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -12,6 +12,8 @@ arm_common_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx.c', 'npcm7xx_b
@@ -150,7 +150,7 @@ index 00c9449..6dfeedd 100644
       * PCI-facing part of the host bridge, not usable without the
       * host-facing part, which can't be device_add'ed, yet.
 diff --git a/hw/sd/sd.c b/hw/sd/sd.c
-index b1b3b12..b4d5e2b 100644
+index b1b3b12..6b9c83b 100644
 --- a/hw/sd/sd.c
 +++ b/hw/sd/sd.c
 @@ -162,6 +162,7 @@ struct SDState {
@@ -222,7 +222,37 @@ index b1b3b12..b4d5e2b 100644
      case 22: /* ACMD22: SEND_NUM_WR_BLOCKS */
      case 30: /* CMD30:  SEND_WRITE_PROT */
      case 51: /* ACMD51: SEND_SCR */
-@@ -3037,6 +3060,7 @@ static const SDProto sd_proto_emmc = {
+@@ -2851,17 +2874,11 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+         break;
+ 
+     case 18:  /* CMD18:  READ_MULTIPLE_BLOCK */
+-        /*
+-         * We will only read one byte at a time. We will be called again with
+-         * the remaining buffer.
+-         */
+-        length = 1;
+-
+         if (sd->data_offset == 0) {
+             if (!address_in_range(sd, "READ_MULTIPLE_BLOCK",
+                                   sd->data_start, io_len)) {
+                 *value = dummy_byte;
+-                return length;
++                return 1;
+             }
+             partition_access = sd->ext_csd[EXT_CSD_PART_CONFIG]
+                     & EXT_CSD_PART_CONFIG_ACC_MASK;
+@@ -2871,7 +2888,9 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+                 sd_blk_read(sd, sd->data_start, io_len);
+             }
+         }
+-        *value = sd->data[sd->data_offset++];
++        length = MIN(length, io_len - sd->data_offset);
++        memcpy(value, sd->data + sd->data_offset, length);
++        sd->data_offset += length;
+ 
+         if (sd->data_offset >= io_len) {
+             sd->data_start += io_len;
+@@ -3037,6 +3056,7 @@ static const SDProto sd_proto_emmc = {
          [16] = {2,  sd_ac,   "SET_BLOCKLEN", sd_cmd_SET_BLOCKLEN},
          [17] = {2,  sd_adtc, "READ_SINGLE_BLOCK", sd_cmd_READ_SINGLE_BLOCK},
          [19] = {0,  sd_adtc, "BUSTEST_W", sd_cmd_unimplemented},
@@ -230,7 +260,7 @@ index b1b3b12..b4d5e2b 100644
          [20] = {3,  sd_adtc, "WRITE_DAT_UNTIL_STOP", sd_cmd_unimplemented},
          [23] = {2,  sd_ac,   "SET_BLOCK_COUNT", sd_cmd_SET_BLOCK_COUNT},
          [24] = {4,  sd_adtc, "WRITE_SINGLE_BLOCK", sd_cmd_WRITE_SINGLE_BLOCK},
-@@ -3208,11 +3232,15 @@ static const Property sdmmc_common_properties[] = {
+@@ -3208,11 +3228,15 @@ static const Property sdmmc_common_properties[] = {
  };
  
  static const Property sd_properties[] = {

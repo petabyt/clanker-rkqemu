@@ -2,18 +2,27 @@
 
 Qemu platform support implemented for the RK3588. Goal is to get unmodified Armbian Ubuntu images booting to desktop.
 
-Mostly done by GLM5.3. I gave it the leaked RK3588 TRM and ARM v8a profile spec split up into text files for referencing.
+Mostly done by GLM5.3. I gave it the RK3588 TRM (thanks [Axl Rose](https://github.com/axlrose/rkdocs)) and ARM v8a profile spec split up into text files for referencing.
 
 - [x] Emulate 16gb LPDDR5 + DDR training
-- [x] HDMI, VOP2, eDP
+- [x] HDMI, eDP (mostly a no-op; framebuffer is read directly from VOP2)
+- [x] Limited VOP2 emulation of layer systems
 - [x] GPIO, IOMUX, PMU, sha256 crypto, etc
 - [x] VirtIO GPU acceleration through PCI bus (Mali is not implemented)
+- [x] Limited rkvdec h264 emulation through host libavcodec
 - [ ] NPU - possibly incorporate research from https://github.com/widgetii/orangepi5plus-npu
+- [ ] RK3399
+- [x] RK3538/RK3539
+- [ ] RK3528/RK3518
+- [ ] RK3568
+
+The most difficult parts of working with the RK3588, like PHY setup, DRAM training, clocks, power managements, and HDMI drivers, are basically no-ops
+and have next to no emulation. Everything else can be modelled after kernel and ATF drivers, which is pretty easy to do.
 
 Milestones I gave the LLM:
 1. Get my [rk bootloader](https://github.com/petabyt/rk) working
 2. Get the proprietary DDR image working
-    - I gave it maskrom access to an Orange Pi 5 for it to work out some details
+  - This is only naively implemented, in order to pass through the code. It doesn't emulate a DRAM controller.
 3. Get EDKII working
 4. Get ATF working
 5. Get minimal Linux/busybox working

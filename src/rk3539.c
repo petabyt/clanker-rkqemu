@@ -6,6 +6,7 @@
  */
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "hw/core/boards.h"
@@ -21,6 +22,7 @@
 #include "system/block-backend-io.h"
 #include "system/physmem.h"
 #include "system/reset.h"
+#include "system/runstate.h"
 #include "system/system.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
@@ -34,16 +36,23 @@
 #include "rk3588-iommu.h"
 #include "rk3588-hdmi.h"
 #include "rk3588-display.h"
+#include "rk3588-stubs.h"
 
 #define RK3539_SRAM_BASE    0xfafd0000ULL
 #define RK3539_DDR_ENTRY    0xfafd1000ULL
 #define RK3539_STACK_TOP    0xfafe4000ULL
+#define RK3539_SRAM_END     0xfaff0000ULL /* Datasheet: 128 KiB system SRAM. */
+/* Preserve the existing synthetic eMMC loader's reserved stack boundary. */
+#define RK3539_RUNTIME_STACK_BASE 0xfafe8000ULL
 #define RK3539_BOOT_IDLE    0xffff0000ULL
 #define RK3539_BOOT_GATE    (RK3539_BOOT_IDLE + 0x1000)
 #define RK3539_SPL_ENTRY    0x03d00000ULL /* rkbin RK3538MINIALL.ini */
 #define RK3539_ATAGS        0x001fe000ULL
 #define RK3539_RAM_SIZE     GiB
 #define RK3539_UART_BASE    0xfdc50000ULL
+#define RK3539_BOOT_MODE_REG  0xfd181000ULL
+#define RK3539_BOOT_BROM_DOWNLOAD 0xef08a53cu
+#define RK3539_GLOBAL_RESET   0xfd000c08ULL
 #define RK3539_IDB_OFFSET   (64 * 512)
 #define RK3539_IDB_MAGIC    0x534e4b52U /* RKNS */
 #define RK3539_IDB_SIZE     2048
@@ -51,6 +60,24 @@
 #define RK3539_DDR_PHY      0xfd720000ULL
 #define RK3539_DDR_CTL      0xfd730000ULL
 #define RK3539_OTP          0xfd9e0000ULL
+
+/* An external xHCI peer for qtests, not a model of an RK3539 host port. */
+static bool rk3539_dwc3_test_host;
+
+static void rk3539_get_dwc3_test_host(Object *obj, Visitor *v,
+                                      const char *name, void *opaque,
+                                      Error **errp)
+{
+    bool value = rk3539_dwc3_test_host;
+    visit_type_bool(v, name, &value, errp);
+}
+
+static void rk3539_set_dwc3_test_host(Object *obj, Visitor *v,
+                                      const char *name, void *opaque,
+                                      Error **errp)
+{
+    visit_type_bool(v, name, &rk3539_dwc3_test_host, errp);
+}
 #define RK3539_GIC_SPIS     256 /* EVB FIQ debugger signal is SPI 243. */
 #define RK3539_GIC_CPU_IFS  4
 #define RK3539_GPIO_FIRST   0xfc300000ULL
@@ -101,6 +128,7 @@ typedef struct RK3539Boot {
     uint8_t *spl;
     size_t spl_len;
     bool spl_ready;
+    hwaddr entry;
     RK3539Regs windows[ARRAY_SIZE(rk3539_windows)];
 } RK3539Boot;
 
@@ -114,8 +142,8 @@ static uint64_t rk3539_regs_read(void *opaque, hwaddr off, unsigned size)
         return 1 << 3;
     case 0xfdb80000 + 4 * 0xa9: /* Innosilicon pre-PLL lock. */
         return !(regs[0xa0] & 1) && regs[0xa1] && (regs[0xb0] & 4);
-    case 0xfdb80000 + 4 * 0xaf: /* Innosilicon post-PLL lock. */
-        return !(regs[0xaa] & 1) && (regs[0xb0] & 4);
+    case 0xfdb80000 + 4 * 0xaf: /* Post-PLL locks before TMDS driver enable. */
+        return !(regs[0xaa] & 1) && regs[0xab] && regs[0xac];
     case 0xfdc78080: /* Secondary cores are powered off. */
         return regs[off / 4] | 0xe;
     case 0xfde30000:
@@ -149,6 +177,17 @@ static void rk3539_regs_write(void *opaque, hwaddr off, uint64_t val,
 
     if (s->base + off == RK3539_DDR_CTL + 0x10) {
         val &= ~(1u << 31); /* MRCTRL0.mr_wr self-clears. */
+    } else if (s->base + off == RK3539_GLOBAL_RESET &&
+               val == 0xfdb9u) {
+        /* rk3539_reset_to_maskrom(): boot mode is written first. Honor the
+         * full sequence instead of a stray global-reset register write. */
+        uint32_t mode = 0;
+
+        physical_memory_read(RK3539_BOOT_MODE_REG, &mode, sizeof(mode));
+        if (mode == RK3539_BOOT_BROM_DOWNLOAD) {
+            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+            return;
+        }
     } else if (s->base == RK3539_DDR_GRF ||
                (s->base == 0xfdbc0000 &&
                 (off == 0xa0 || off == 0xb0 || off == 0xb4))) {
@@ -234,7 +273,7 @@ static const MemoryRegionOps rk3539_boot_gate_ops = {
     .read = rk3539_boot_gate_read,
     .write = rk3539_boot_gate_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static void rk3539_boot_reset(void *opaque)
@@ -254,19 +293,19 @@ static void rk3539_boot_reset(void *opaque)
 
     /* Provisional BootROM ABI; the blob copies 32 bytes from x0. */
     physical_memory_write(RK3539_SRAM_BASE, bootdata, sizeof(bootdata));
-    physical_memory_write(RK3539_DDR_ENTRY, boot->ddr, boot->ddr_len);
+    physical_memory_write(boot->entry, boot->ddr, boot->ddr_len);
     cpu->env.xregs[0] = RK3539_SRAM_BASE;
     cpu->env.xregs[1] = 8;
     cpu->env.xregs[30] = RK3539_BOOT_IDLE;
     cpu->env.xregs[31] = RK3539_STACK_TOP;
-    cpu_set_pc(CPU(cpu), RK3539_DDR_ENTRY);
+    cpu_set_pc(CPU(cpu), boot->entry);
 }
 
 static void rk3539_load_idb(RK3539Boot *boot, BlockBackend *emmc)
 {
     uint8_t header[RK3539_IDB_SIZE];
     int64_t capacity = blk_getlength(emmc);
-    unsigned offset, len;
+    unsigned offset, len, load;
 
     /* QEMU convention: v2 ID block at LBA 64 of the eMMC user area. */
     if (capacity < RK3539_IDB_OFFSET + RK3539_IDB_SIZE ||
@@ -277,11 +316,19 @@ static void rk3539_load_idb(RK3539Boot *boot, BlockBackend *emmc)
         exit(1);
     }
 
-    /* First v2 image entry: offset and size in 512-byte sectors. */
+    /* First v2 image entry: offset and size in 512-byte sectors. The load
+     * address mirrors the vendor download header: 0xffffffff selects the
+     * chip default (0xfafd1000); any explicit address is honored. */
     offset = RK3539_IDB_OFFSET + lduw_le_p(header + 0x78) * 512;
     len = lduw_le_p(header + 0x7a) * 512;
-    if (offset < RK3539_IDB_OFFSET + sizeof(header) || !len ||
-        len > RK3539_STACK_TOP - RK3539_DDR_ENTRY - 4 * KiB ||
+    load = ldl_le_p(header + 0x7c);
+    boot->entry = load == 0xffffffffU ? RK3539_DDR_ENTRY : load;
+    hwaddr image_limit = boot->entry >= RK3539_STACK_TOP ?
+                         RK3539_SRAM_END - 4 * KiB :
+                         RK3539_RUNTIME_STACK_BASE;
+    if (boot->entry < RK3539_DDR_ENTRY ||
+        boot->entry >= image_limit || len > image_limit - boot->entry ||
+        offset < RK3539_IDB_OFFSET + sizeof(header) || !len ||
         offset > capacity || len > capacity - offset) {
         error_report("rk3539: eMMC DDR image is outside the boot area or SRAM");
         exit(1);
@@ -407,13 +454,15 @@ static void rk3539_init(MachineState *ms)
         memory_region_add_subregion_overlap(sysmem, addr, alias, -1);
     }
     memory_region_init_ram(sram, NULL, "rk3539.sram",
-                           RK3539_STACK_TOP - RK3539_SRAM_BASE, &error_fatal);
+                           RK3539_SRAM_END - RK3539_SRAM_BASE, &error_fatal);
     memory_region_add_subregion(sysmem, RK3539_SRAM_BASE, sram);
     /* BL31's second load segment (.text_pmusram). */
     memory_region_init_ram(pmu_sram, NULL, "rk3539.pmu-sram", 8 * KiB,
                            &error_fatal);
     memory_region_add_subregion(sysmem, 0xfaff0000, pmu_sram);
-    memory_region_init_rom(idle, NULL, "rk3539.boot-return", 0x28,
+    /* Synthetic 32 KiB bootrom window: the boot-return code at zero, then a
+     * self-identifying address pattern the USB dump test can verify. */
+    memory_region_init_rom(idle, NULL, "rk3539.boot-return", 0x8000,
                            &error_fatal);
     idle_code = memory_region_get_ram_ptr(idle);
     /* Stage SPL only after DDR succeeds; use the same provisional ABI. */
@@ -427,10 +476,13 @@ static void rk3539_init(MachineState *ms)
     stl_le_p(idle_code + 0x1c, 0xd61f0040); /* br x2 */
     stl_le_p(idle_code + 0x20, 0xd503207f); /* idle: wfi */
     stl_le_p(idle_code + 0x24, 0x17ffffff); /* b idle */
+    for (unsigned off = 0x28; off < 0x8000; off += 4) {
+        stl_le_p(idle_code + off, RK3539_BOOT_IDLE + off);
+    }
     memory_region_add_subregion(sysmem, RK3539_BOOT_IDLE, idle);
     memory_region_init_io(gate, OBJECT(ms), &rk3539_boot_gate_ops, boot,
                           "rk3539.boot-gate", 4);
-    memory_region_add_subregion(sysmem, RK3539_BOOT_GATE, gate);
+    memory_region_add_subregion_overlap(sysmem, RK3539_BOOT_GATE, gate, 1);
 
     /* Cortex-A55 advertises AArch32 debug, but QEMU leaves DBGDIDR absent.
      * Match its six breakpoints and four watchpoints (ID_AA64DFR0_EL1).
@@ -515,8 +567,23 @@ static void rk3539_init(MachineState *ms)
     create_unimplemented_device("rk3539.vdpp", 0xfd831000, 0x500);
     create_unimplemented_device("rk3539.vdpp-coeff", 0xfd832800, 0x50);
     create_unimplemented_device("rk3539.rkvdec", 0xfda10000, 0x700);
-    /* No Synopsys ID: the DWC3 driver declines to bind. */
-    create_unimplemented_device("rk3539.dwc3", 0xfc000000, 0x100000);
+    /* Shares the experimental device-mode core with RK3588.  The stick's
+     * DT assigns SPI 201 and permits high-speed operation only. */
+    rk_dwc3_create_otg(sysmem, 0xfc000000, 0x100000,
+                       qdev_get_gpio_in(gic, 201));
+    if (rk3539_dwc3_test_host) {
+        DeviceState *peer = qdev_new("sysbus-xhci");
+
+        peer->id = g_strdup("rk3539-test-usb");
+        qdev_prop_set_uint32(peer, "p2", 1);
+        qdev_prop_set_uint32(peer, "p3", 0);
+        qdev_prop_set_uint32(peer, "intrs", 1);
+        qdev_prop_set_uint32(peer, "slots", 32);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(peer), &error_fatal);
+        /* Test harness peer, not a guest SoC device.  Keep it outside the
+         * stick's 32-bit MMIO and the GPU window at 0xfb000000. */
+        sysbus_mmio_map(SYS_BUS_DEVICE(peer), 0, 0x200000000ULL);
+    }
     ehci = SYS_BUS_DEVICE(qdev_new("platform-ehci-usb"));
     ohci = SYS_BUS_DEVICE(qdev_new("sysbus-ohci"));
     sysbus_realize_and_unref(ehci, &error_fatal);
@@ -582,6 +649,8 @@ static void rk3539_init(MachineState *ms)
 
 static void rk3539_machine_init(MachineClass *mc)
 {
+    ObjectClass *oc = OBJECT_CLASS(mc);
+
     mc->desc = "Rockchip RK3539 (experimental eMMC DDR boot)";
     mc->init = rk3539_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a55");
@@ -591,5 +660,10 @@ static void rk3539_machine_init(MachineClass *mc)
     mc->no_floppy = true;
     mc->no_cdrom = true;
     mc->no_parallel = true;
+    object_class_property_add(oc, "dwc3-test-host", "bool",
+                              rk3539_get_dwc3_test_host,
+                              rk3539_set_dwc3_test_host, NULL, NULL);
+    object_class_property_set_description(oc, "dwc3-test-host",
+        "Create a synthetic xHCI peer for DWC3 gadget testing");
 }
 DEFINE_MACHINE("rk3539", rk3539_machine_init)

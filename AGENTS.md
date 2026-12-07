@@ -116,7 +116,15 @@ it is far easier to grep and read a few hundred lines than to page through PDFs.
    (boot demo -> self-exit rc=0).  The recipe wipes build/AppDir first —
    linuxdeploy does NOT re-deploy usr/bin/qemu-system-aarch64 when the file
    already exists, so without the wipe the image ships a stale binary.
-9. Do not edit README.md. Only Daniel can edit it.
+9. Do not edit README.md. Only Daniel (owner of rkqemu) can edit it.
+10. Daniel uses his own computer with a full graphical desktop and working libfuse.
+    He cannot access the agent's /tmp or /tmp/opencode and can only test delivered
+    AppImages, not local dynamically linked binaries or artifacts on the agent's
+    filesystem. Deliver a self-contained AppImage (including required firmware,
+    payloads and launch support) to an accessible location; do not give him a
+    command requiring agent-local files, a build tree, or /tmp/opencode. Do not
+    ask him to set APPIMAGE_EXTRACT_AND_RUN. Test the actual delivered AppImage
+    and clearly report anything not verified.
 
 ## Debug toolkit
 - Hang in a poll loop: -d exec (tail it), or gdbstub -s -S + aarch64-linux-gnu-gdb.

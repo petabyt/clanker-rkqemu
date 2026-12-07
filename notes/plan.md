@@ -1,5 +1,18 @@
 # RK3588 QEMU — Plan
 
+RK3539 TV-stick firmware bring-up is tracked separately in
+[the `rk` board note](../futo-bootloader/rk/docs/rk3539-tv-stick.md). Its
+opt-in RAM-only target reimplements the hardware-tested LED/Maskrom diagnostic
+in freestanding C. On hardware, both LEDs lit with the C build and the stick
+returned to Maskrom without a host reset after upload. The lab runner reuses
+the same RAM-only test flow. This does not change the normal RK3588 boot path.
+The reverse-linked DDR/LED stage completed DDR in QEMU. Its link-only receiver
+benchmark leaves 2,742 bytes in the modeled SRAM gap with 9,600 bytes of
+receiver state assigned to DRAM. RK3539 USB handoff is not implemented.
+The QEMU-only combined image runs DDR and receiver CRC/chunk checks using a
+synthetic eMMC header; the existing mkimage limit rejects its size. It does
+not test USB (RK3539 DWC3 is unimplemented).
+
 Goal: emulate the RK3588 subsystem in QEMU well enough to boot, on the Orange Pi 5
 and Cool-Pi Genbook reference boards:
 
@@ -3480,3 +3493,308 @@ PASS: RK3539 executed BL33 at EL2 via BL31 from eMMC; blank eMMC rejected
 
 BL33 is a probe, not U-Boot proper. No OP-TEE or secondary cores are
 included in this test.
+
+U-Boot exit: `make test-rk3539-uboot RK3538_DDR=… RK3538_SPL=… RK3538_BL31=…`.
+A minimal QEMU-specific U-Boot BL33 runs through the same eMMC and BL31
+path. Its embedded DTB exposes the console and the backed 1 GiB of DRAM.
+The test checks the EL2 entry, U-Boot's DRAM report, and a live command:
+
+```text
+U-Boot 2026.10
+DRAM:  1 GiB
+=> echo RK3539_UBOOT_OK
+RK3539_UBOOT_OK
+PASS: RK3539 ran a command in U-Boot from eMMC; blank eMMC rejected
+```
+
+Linux/BusyBox exit: `make test-rk3539-linux RK3538_DDR=… RK3538_SPL=… RK3538_BL31=…`.
+U-Boot reads the `linux` FIT from the same eMMC using SDHCI; the RK3539
+device tree and UART IRQ carry the boot to an interactive BusyBox shell.
+Observed on local QEMU and the rebuilt AppImage:
+
+```text
+MMC read: dev # 0, block # 32768, count 85424 ... 85424 blocks read: OK
+Starting kernel ...
+RK3539_BUSYBOX_OK
+aarch64
+PASS: RK3539 booted Linux and ran a command in BusyBox from eMMC; blank eMMC rejected
+```
+
+The AppImage's RK3588 Genbook demo also self-exited with an empty guest-errors
+log. This milestone verifies U-Boot's eMMC reads, not Linux block-device support
+or a disk-backed rootfs. See [RK3539-EMMC.md](RK3539-EMMC.md) for manual boot.
+
+Vendor EVB exit: `make test-rk3539-evb` uses
+Rockchip's `develop-6.12` BSP and its stock `rk3539-evb1-ddr4-v10.dtb`,
+not the generic smoke-test DTB. QEMU now routes UART0 to the EVB's SPI 54
+and exposes enough interrupt lines for the EVB FIQ debugger's SPI 243.
+The stock DTB remains in the FIT; U-Boot reserves BL31's runtime RAM before
+handoff. The test uses `maxcpus=1 cpuidle.off=1` and verifies a live reply
+over the vendor `ttyFIQ0` console. Observed:
+
+```text
+Machine model: Rockchip RK3539 EVB1 DDR4 V10 Board
+Run /bin/busybox as init process
+RK3539_BUSYBOX_OK
+aarch64
+PASS: RK3539 booted Linux and ran a command in BusyBox from eMMC; blank eMMC rejected
+```
+
+Persistent root exit: `make test-rk3539-rootfs` boots the same BSP and EVB
+DTB without an initramfs or U-Boot prompt input. The test checks that `/` is
+the writable ext4 partition on the eMMC controller, syncs a fresh marker and
+checks it after a second cold boot with the same disk copy. Observed:
+
+```text
+RK3539_ROOTFS_WRITTEN
+RK3539_ROOTFS_PERSISTED
+PASS: RK3539 autobooted from writable eMMC ext4 and retained data across cold boots
+```
+
+### RK3539 native VOP2 / HDMI
+
+**Exit:** A new `make test-rk3539-hdmi` boots the vendor BSP with the stock
+EVB DTB from eMMC. A guest DRM/KMS test selects the native HDMI connector,
+modesets one EDID-advertised mode, and flips between two linear XRGB8888
+test patterns. The guest verifies page-flip completion and the host checks
+two QMP screendumps of the named HDMI console for the expected dimensions
+and colors.
+No virtio-gpu, ramfb injection, or forced-connected kernel argument counts.
+
+1. **Baseline DRM.** On the existing eMMC rootfs, collect connector status,
+   modes, EDID, and CRTC/plane assignments from sysfs and a small ARM64 KMS
+   probe (or `modetest`). The vendor log already shows VOP and HDMI bound and
+   DRM initialized, but also `Pre-PLL unlock`; binding alone proves no output.
+   Trace just the display MMIO during detection and a modeset. Use the BSP's
+   `rk3538_vop` tables, HDMI glue, PHY driver and EVB DTB as the register map.
+2. **Make HDMI discoverable — passed.** The RK3539 machine wires the common
+   DW HDMI QP model at `0xfdb00000` with the EVB IRQ map, a fixed HPD level
+   in PMU GRF, and basic Innosilicon PHY lock status. The vendor driver uses
+   16-byte DDC reads; the shared model now fills all requested data lanes.
+   `make test-rk3539-hdmi-detect` asks DRM to detect the sink (not force it),
+   and verifies the base EDID header/checksum and advertised mode. Local QEMU
+   and the rebuilt AppImage reported:
+
+   ```text
+   PASS: RK3539 native HDMI connected, valid EDID, 1920x1080 advertised
+   ```
+3. **VP0 modeset and vblank — passed.** The RK3538 variant of the VOP2 model
+   exposes the BSP's version, masked configuration latches, and VP0 interrupt
+   registers at `0xfdbe0000`. The stock EVB driver uses SPI 160 for frame-start
+   events. The model currently runs at a fixed 60 Hz. The BSP snapshots the
+   MMIO window using paired 64-bit loads; QEMU splits each 64-bit access into
+   two 32-bit register accesses rather than aborting the first modeset.
+4. **Scanout — passed.** ESmart0's latched linear XRGB8888 framebuffer is
+   fetched through the VOP IOMMU model and shown on the named `hdmi` console.
+   The KMS probe waits for the flip-complete event; the host checks every
+   pixel in the two 1920×1080 QMP screenshots. `make test-rk3539-hdmi`:
+
+   ```text
+   RK3539_KMS_RED: verified 1920x1080 pixels
+   RK3539_KMS_GREEN: verified 1920x1080 pixels
+   PASS: RK3539 native HDMI modeset, page flip, and VOP2 scanout
+   ```
+
+5. **Regress and package — passed.** The screenshot test passed on the rebuilt
+   AppImage. RK3539 eMMC persistence, EVB initramfs and HDMI detection, plus
+   the RK3588 P9 scanout and Genbook AppImage self-exit, still pass.
+
+Defer hotplug transitions, HDMI audio/CEC/HDCP/eARC, analog TV, scaling,
+overlays, AFBC, and desktop acceleration. Preserve the serial boot path.
+
+### RK3539 rk bootloader HDMI demo
+
+See [RK3539 HDMI tests so far](RK3539-HDMI.md) for the short hardware checklist.
+
+`make test-rk3539-hdmi-demo` boots a separate post-DDR `rk` image in QEMU,
+without a disk, vendor firmware, or a Linux guest. The stand-alone harness
+loads `rk` into DRAM at `0x10000`. Firmware initializes DW HDMI QP v2 and
+the Innosilicon PHY, then configures the RK3538 variant of the existing
+`rk` VOP2 driver (VP0 / ESmart0). The EL2 demo obtains a linear ARGB8888
+screen via `FU_GET_SCREEN_LIST` and draws eight color bars. The framebuffer
+reserves 8,294,400 bytes at `0x08000000` for this image only; the stride is
+7,680 bytes. No existing boot path is changed. The test checks transmitter
+mode, modeled PLL status, routing, the MMIO diagnostics log, and all pixels
+of the QMP screenshot from the native `hdmi` console.
+
+The QEMU sink advertises 1080p60 in a base-only EDID, so the test exercises
+DVI-compatible TMDS, not HDMI AVI packet transmission. QEMU renders VOP2
+scanout directly and models HPD and PLL status; it cannot validate the
+wire signal or the real DDR/clock/power startup state. The driver assumes
+an initialized post-DDR clock tree with a 1188 MHz GPLL and a 24 MHz PHY
+reference. Physical stick bring-up, full payload-loader integration, audio,
+and dynamic hotplug are not part of this test.
+
+For the first physical-stick test, build `make appimage-rk3539-hdmi-demo
+RK3539_RKBIN=/path/to/rkbin RK3539_DEMO_APPIMAGE=rk3539-hdmi-stick-x86_64.AppImage`.
+The AppImage's `--stick` mode uses the lab Pi's existing Maskrom runner and
+only downloads to RAM. After vendor DDR, a stackless CODE472 shim checks
+for EL3 with its MMU off and copies the same demo to `0x10000`. The QEMU
+test also starts that shim at `0x03000000` and verifies every scanout pixel;
+it does not emulate the vendor USB download. The hardware test needs no
+UART: both LED outputs mark CODE472 entry, steady red marks HDMI setup,
+and the other LED alone marks driver setup success, before the EL2 payload
+draws. The board DT calls that output green; the observer saw blue. Setup
+errors flash red in groups: 1 HPD, 2 EDID, 3 no advertised 1080p60, 4 pre-PLL,
+5 post-PLL, 6 framebuffer. Only the display can confirm an active HDMI signal
+and color bars. On the stick, the payload now requests a MaskROM reset ten
+seconds after drawing. Setup errors still hold their LED codes for diagnosis.
+
+First physical run: `rkdeveloptool db` reported success, but the host still
+saw Maskrom on the same USB address and the display reported no signal.
+CODE472 execution was not observed. With LED checkpoints added, the QEMU
+regression passed (checking GPIO stub writes and all scanout pixels), but
+the physical retry timed out in `db` on the same Maskrom connection. Use a
+fresh power-on into Maskrom and the known LED-only diagnostic as a control
+before attributing either result to HDMI.
+
+After a power cycle the LED control showed blue for about five seconds and
+returned to Maskrom on a fresh address. The following HDMI upload produced
+steady red and no signal, consistent with entering display setup; that build
+could not distinguish a setup error from a stall. The next build applies the
+stock HPD/DDC pad bias and DDC Schmitt settings and reports errors by flash count.
+On the stick, two flashes confirmed firmware entry and HPD, but no valid
+base EDID. The follow-up programs the stock 360 ns SDA falling-edge delay,
+stages the DDC address/count before triggering reads, and retries transfers.
+It separates invalid EDID (2) from DDC timeout (7) and NACK (8). Both QEMU
+demo paths passed; the follow-up RAM download succeeded on the stick,
+with display/LED observations still pending.
+
+The display-disconnected run gave one flash (HPD); after reconnecting,
+completed DDC transfers still yielded invalid EDID. For isolation, the
+physical-stick demo now skips EDID and sends fixed CTA VIC 16 (1920x1080p60,
+RGB HDMI TMDS), still requiring HPD. The direct QEMU demo retains EDID
+negotiation. `make test-rk3539-hdmi-demo` passed for both, including AVI
+register checks for the fixed path. The fixed loader uploaded to the real
+stick in Maskrom; physical signal and color bars are not yet confirmed.
+
+The fixed-mode hardware run showed steady red and no picture. The follow-up
+adds a both-LED checkpoint after PHY lock, bounds the wait loops even if the
+counter stalls, and reports EL3 faults as 10–15 red flashes (clocks/HPD,
+PHY, TX, VOP, video enable, framebuffer clear, respectively). Both QEMU paths
+passed with the checkpoint; the next hardware run needs a fresh power cycle.
+
+On hardware, 12 flashes identified an EL3 fault after both PHY PLLs reported
+lock, during transmitter setup and before VOP programming. The next build
+passed both QEMU tests and was downloaded to the stick in Maskrom (USB
+address 037). It reports CPU faults as one long blue flash followed by red
+flashes: 1 pixel-clock switch, 2 scramble config, 3 HDCP2 bypass, 4 link mode,
+5 packet disable, 6 AVI data, 7 frame composer, 8 packet enable.
+
+One blue followed by three red flashes localized the physical fault to
+QP `HDCP2LOGIC_CONFIG0` (`0xfdb008e0`). The unprotected demo now leaves the
+HDCP2 engine disconnected via VO GRF and does not access that register.
+Both QEMU paths passed. The replacement loader is staged for a fresh
+hardware run; physical output is not confirmed yet.
+
+With the HDCP2 register skipped, the stick progressed through link mode and
+AVI data writes, then reported blue plus seven red flashes at QP frame
+composer register `0xfdb00864` (HDCP rekey timing). The demo now leaves that
+setting at its reset default. Both QEMU tests passed; the new RAM-only
+loader is staged on the Pi for a fresh hardware run.
+
+The no-rekey run (USB address 041) produced a black picture with a thin
+purple strip at the left edge: HDMI output reached the display, but the
+expected color bars were not visible. The follow-up programs VP0's post
+active window directly from the mode instead of reading back timing before
+the latch, and explicitly disables post scaling. Both QEMU tests passed,
+including post-window register checks. The new RAM-only loader uploaded
+successfully (USB address 043); its hardware picture is not yet confirmed.
+
+The post-window change did not change the thin purple strip. The next test
+matches the vendor RK3538 VP0 HDMI internal packing (AAAA, `0xf`) instead
+of P888 while retaining RGB 8 bpc on the link and ARGB8888 in memory. Both
+QEMU tests passed, including a VP0 output-mode register check. The loader
+is staged on the Pi for a fresh hardware run.
+
+The AAAA packing run left the purple strip unchanged. The first timed-reset
+build issued the expected writes in QEMU via an EL2-to-EL3 call, but the
+stick did not reattach within 30 seconds. The new stick test draws the same
+bars and holds for ten seconds entirely at EL3, then requests MaskROM reset,
+independent of the unverified hardware EL2 handoff. Both QEMU paths passed:
+the direct demo still tests the EL2 handoff, and the relocated stick demo
+checks every pixel and the expected reset writes. A new MaskROM USB address
+is the hardware reset check. On the physical stick the EL3 build reattached
+10.739 seconds after upload (USB address 049 → 050), and `rkdeveloptool ld`
+confirmed Maskrom without a host reset after upload. The picture from this
+run had no visible color bars. A follow-up switches VP0 to a white background
+with ESmart0 disabled for four seconds, then enables framebuffer scanout
+for six seconds. Both QEMU paths passed, including register checks for the
+background phase (the model does not render it). On the stick the diagnostic
+returned to Maskrom after 10.593 seconds (USB address 050 → 051); its visual
+result is pending.
+
+The same purple strip remained during the white-background diagnostic.
+The follow-up pulses the stock VP0 pixel-domain reset after PHY lock and
+enables VOP config-done before programming the shadow registers. Both QEMU
+paths passed, and the stick reattached in Maskrom after 10.819 seconds
+(USB address 051 → 052). The picture for this follow-up is unconfirmed.
+
+The VP0 startup change left the purple strip unchanged. The next diagnostic
+samples the live VP0 line counter and HDMI QP clock status without changing
+the video settings. Steady red means the line counter did not move, both
+LEDs means it moved but the QP did not report all three clocks on, and blue
+alone means both checks passed. Both QEMU paths passed. The physical run
+returned to Maskrom after 10.534 seconds (USB address 052 → 053); LED
+observation is pending.
+
+A separate solid-background loader programs VP0 to green for the entire
+test window, leaving ESmart0 disabled from the start and never writing the
+framebuffer. QEMU verified the background control, disabled DMA, untouched
+framebuffer, and reset request; it does not render VP0's background. The
+physical stick returned to Maskrom 9.625 seconds after upload (USB address
+053 → 054). The on-screen result is pending.
+
+The green-only run showed the same purple strip. VP0 is configured to take
+the Innosilicon PHY's 148.5 MHz pixel clock, but PHY PLL lock does not prove
+that clock reaches VP0 or the QP. The follow-up counts VP0 line-counter wraps
+for about one second and checks QP CMU status. Blue flash groups: 1 stopped,
+2 scan cadence outside the 60 Hz tolerance, 3 near 60 Hz but QP clocks not
+all reported on, 4 both checks pass. The QEMU register/reset check passed;
+the stick returned to Maskrom after 9.646 seconds (054 → 055). Four blue
+flashes on hardware confirm VP0's scan cadence was near 60 Hz and the QP
+reported its IPI, video and link clocks on. This does not verify the TMDS
+signal or pixel delivery to the display.
+
+The solid-background 720p60 variant uses CTA VIC 4 and the vendor 74.25 MHz
+PHY settings, with ESmart0 still off. QEMU verified timing, PHY divider
+writes, AVI VIC, no DMA, and the reset request. On the stick it returned
+to MaskROM 9.670 seconds after the RAM-only upload (055 → 056); the picture
+was visually identical to the 1080p60 purple strip. This does not rule out
+a PHY configuration issue shared by both modes. The 1080p60 QEMU regression
+also passed after adding 720p60.
+
+Compared startup with the RK3538 BSP instead of booting stock. The demo now
+starts the PHY pre-PLL for VP0, configures VOP2, enables the QP video datapath,
+then enables the PHY serializer and toggles `pdata_en`. The two faulting QP
+registers remain untouched. QEMU verified the write order and both framebuffer
+regressions passed. The 1080p60 solid-green RAM run returned to MaskROM after
+9.382 seconds (USB 056 → 057); the user saw the same strip and four blue
+flashes.
+
+The next solid-green run explicitly disables post sharpening at
+`0xfdbe6c00`, matching the BSP's all-planes-off workaround for stripes.
+QEMU traced the write and both framebuffer regressions passed. The stick
+returned to MaskROM after 9.581 seconds (USB 057 → 058). The display turned
+off automatically; after it woke, the same loader returned to MaskROM after
+9.650 seconds on retry (USB 058 → 059). The user saw the same purple strip
+and four blue flashes, so explicitly disabling post sharpening did not help.
+
+The read-only QP probe samples `VIDEO_INTERFACE_STATUS0` and
+`VIDEO_MONITOR_STATUS0..6` after a second of 1080p60 solid green. Repeated
+blue codes: 1 timing monitor all zero, 2 nonzero without a candidate active
+size pair, 3 candidate 1920×1080, 4 candidate active size and 2200×1125
+totals, 5 unexpected input format/depth. Three red flashes report an access
+fault and still reset. Timing fields aren't documented by the BSP, so
+matches are suggestive only. QEMU tests passed; the hardware run returned
+to MaskROM after 9.644 seconds (059 → 060). The strip was unchanged and four
+blue flashes indicated RGB 8 bpc and candidate matches for all four dimensions.
+
+The BSP's QP atomic enable sends Clear AVMUTE after TMDS starts. Added the
+same packet-control write and General Control Packet enable after PHY startup.
+QEMU verified ordering and both color-bar regressions passed. The solid-green
+RAM run returned to MaskROM after 9.677 seconds (060 → 061). The user reported
+the line was gone and four blue flashes; green output was not confirmed.
+The white-then-bars RAM test with Clear AVMUTE returned to MaskROM after
+10.556 seconds (061 → 062). The user reported a black screen and steady blue
+(VP0 scanning, QP clocks on); neither white nor bars was observed.

@@ -21,6 +21,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/core/sysbus.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/irq.h"
 #include "qemu/module.h"
 #include "rk3588-hdmi.h"
@@ -95,10 +96,28 @@ struct RkHdmiState {
     uint32_t regs[HDMI_REG_STORAGE / 4];
     uint32_t i2c_status;               /* MAINUNIT_1_INT_STATUS bits */
     uint32_t i2c_mask_n;               /* MAINUNIT_1_INT_MASK_N bits */
+    bool hdmi_sink;
 };
 
-static uint8_t rk_hdmi_edid_byte(unsigned int index)
+/* CTA extension: VIC 16 and HDMI Licensing VSDB (OUI 000c03). */
+static const uint8_t rk_hdmi_cta[128] = {
+    [0] = 0x02, [1] = 0x03, [2] = 0x0c, [4] = 0x41, [5] = 0x90,
+    [6] = 0x65, [7] = 0x03, [8] = 0x0c, [127] = 0xaa,
+};
+
+static uint8_t rk_hdmi_edid_byte(struct RkHdmiState *s, unsigned int index)
 {
+    if (s->hdmi_sink) {
+        if (index == 126) {
+            return 1;
+        }
+        if (index == 127) {
+            return 0xc9;
+        }
+        if (index >= 128 && index < 256) {
+            return rk_hdmi_cta[index - 128];
+        }
+    }
     return index < sizeof(rk3588_hdmi_edid) ?
            rk3588_hdmi_edid[index] : 0x00;
 }
@@ -140,7 +159,7 @@ static void rk_hdmi_i2c_xfer(struct RkHdmiState *s, uint32_t ctl)
         memset(&s->regs[I2CM_RDDATA_0_3 / 4], 0, 16);
         for (unsigned int i = 0; i < count; i++) {
             s->regs[I2CM_RDDATA_0_3 / 4 + i / 4] |=
-                (uint32_t)rk_hdmi_edid_byte(offset + i) << (8 * (i % 4));
+                (uint32_t)rk_hdmi_edid_byte(s, offset + i) << (8 * (i % 4));
         }
         break;
     default:
@@ -245,12 +264,17 @@ static void rk_hdmi_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(sbd, &s->hpd_irq);
 }
 
+static const Property rk_hdmi_properties[] = {
+    DEFINE_PROP_BOOL("hdmi-sink", struct RkHdmiState, hdmi_sink, false),
+};
+
 static void rk_hdmi_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
     dc->realize = rk_hdmi_realize;
+    device_class_set_props(dc, rk_hdmi_properties);
     rc->phases.hold = rk_hdmi_reset_hold;
     dc->desc = "Rockchip RK3588 DW HDMI QP TX";
 }

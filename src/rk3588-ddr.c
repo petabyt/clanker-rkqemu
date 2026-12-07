@@ -160,6 +160,13 @@ uint64_t rk3588_ddr_test_read(uint32_t stored, hwaddr off)
  */
 uint64_t rk3588_ddr_cfg2_read(uint32_t stored, hwaddr off)
 {
+    /* GUESS: v1.16 uses bits 31:30 of each channel's +0xb8 as a register
+     * layout selector. Zero selects 0xffffffff offsets and causes an
+     * unaligned MMIO read. Preserve any nonzero selector; reset value 1 is
+     * an emulator approximation, not board evidence. */
+    if ((off & 0xffff) == 0xb8) {
+        return (stored & 0xc0000000u) ? stored : stored | 0x40000000u;
+    }
     switch (off & 0xfff) {
     case 0xa24: return stored | 0x2;   /* ff007470 poll, GUESS */
     case 0x684: return stored | 0x1;   /* ff006444 poll (after |=4), GUESS */

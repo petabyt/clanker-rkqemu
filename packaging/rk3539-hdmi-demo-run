@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+appdir=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+case "${1-}" in
+    --stick|--export-stick-loader)
+        mode=$1
+        shift
+        loader="$appdir/usr/share/qemu/rk3539-hdmi-stick-loader.bin"
+        if [ ! -f "$loader" ]; then
+            echo 'This AppImage does not include the physical-stick loader.' >&2
+            exit 1
+        fi
+        if [ "$mode" = --stick ]; then
+            exec python3 "$appdir/usr/share/qemu/run-rk3539-maskrom.py" --hdmi "$loader" "$@"
+        fi
+        [ "$#" -eq 1 ] || { echo 'Usage: --export-stick-loader OUTPUT' >&2; exit 2; }
+        set -C # never overwrite an existing file
+        cat "$loader" > "$1"
+        exit
+        ;;
+esac
+cd "$appdir/usr/share/qemu"
+if [ "$#" -eq 0 ]; then
+    set -- -display gtk,zoom-to-fit=on -serial stdio
+fi
+exec "$appdir/usr/bin/qemu-system-aarch64" -M rk3539 -m 1G -monitor none \
+    -device loader,file=rk3539-hdmi-demo.bin,addr=0x10000,cpu-num=0,force-raw=on "$@"

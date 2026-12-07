@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=RK3539 HDMI Demo
+Exec=rk3539-hdmi-demo
+Icon=rk3588-qemu
+Categories=Development;Emulator;
+Terminal=false

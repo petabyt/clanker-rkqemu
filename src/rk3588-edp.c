@@ -222,6 +222,8 @@ static void rk_edp_aux_exec(struct RkEdpState *s)
         }
     }
 
+    /* BUFFER_DATA_CTL[4:0] reports bytes received by the AUX engine. */
+    s->regs[EDP_BUFFER_DATA_CTL / 4] = (!nack && rd) ? len : 0;
     s->aux_status = nack ? AUX_STATUS_NACK : 0;
     s->regs[EDP_AUX_CH_STA / 4] =
         (s->regs[EDP_AUX_CH_STA / 4] & ~0x1fu) | s->aux_status;
@@ -311,9 +313,9 @@ static void rk_edp_write(void *opaque, hwaddr offset, uint64_t value,
             }
             return;
         case EDP_BUFFER_DATA_CTL:
-            *reg = value;
             if (value & BUF_CLR) {
                 memset(&s->regs[EDP_BUF_DATA_0 / 4], 0, 16 * 4);
+                *reg = 0;
             }
             return;
         case EDP_AUX_CH_CTL_2:
