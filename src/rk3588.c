@@ -175,6 +175,8 @@ static bool rk3588_vgpu;
 static bool rk3588_sram_boot;
 /* QEMU-only xHCI adapter for packaged EL3/EL2 boot tests. */
 static bool rk3588_payload_xhci;
+/* Opt-in USB/IP export of the shared OTG gadget (localhost by default). */
+static bool rk3588_usbip_server;
 static bool rk3588_maskrom_test;
 static uint8_t *rk3588_sram_image;
 static size_t rk3588_sram_image_size;
@@ -1602,6 +1604,12 @@ static void rk3588_init(MachineState *ms)
         rk3588_create_virtio_gpu(gic);
     }
     rk3588_create_stub_regions(get_system_memory(), gic);
+    if (rk3588_usbip_server) {
+        DeviceState *usbip = qdev_new("rk-usbip-bridge");
+
+        usbip->id = g_strdup("rk3588-usbip");
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(usbip), &error_fatal);
+    }
     if (rk3588_bootrom) {
         rk3588_create_sfc();
     }
@@ -1753,6 +1761,19 @@ static void rk3588_set_payload_xhci(Object *obj, Visitor *v, const char *name,
     visit_type_bool(v, name, &rk3588_payload_xhci, errp);
 }
 
+static void rk3588_get_usbip_server(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    bool val = rk3588_usbip_server;
+    visit_type_bool(v, name, &val, errp);
+}
+
+static void rk3588_set_usbip_server(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    visit_type_bool(v, name, &rk3588_usbip_server, errp);
+}
+
 static void rk3588_get_maskrom_test(Object *obj, Visitor *v, const char *name,
                                     void *opaque, Error **errp)
 {
@@ -1878,6 +1899,13 @@ static void rk3588_machine_class_init(ObjectClass *oc, const void *data)
                               NULL, NULL);
     object_class_property_set_description(oc, "payload-xhci",
         "Enable the experimental USB-A xHCI adapter for packaged boot images");
+
+    object_class_property_add(oc, "usbip-server", "boolean",
+                              rk3588_get_usbip_server,
+                              rk3588_set_usbip_server, NULL, NULL);
+    object_class_property_set_description(oc, "usbip-server",
+        "Create a USB/IP server bridge exporting the OTG gadget "
+        "(bus rk3588-usbip.0, 127.0.0.1:3240)");
 
     object_class_property_add(oc, "maskrom-test", "boolean",
                               rk3588_get_maskrom_test, rk3588_set_maskrom_test,

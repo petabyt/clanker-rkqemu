@@ -63,6 +63,8 @@
 
 /* An external xHCI peer for qtests, not a model of an RK3539 host port. */
 static bool rk3539_dwc3_test_host;
+/* Opt-in USB/IP export of the shared OTG gadget (localhost by default). */
+static bool rk3539_usbip_server;
 
 static void rk3539_get_dwc3_test_host(Object *obj, Visitor *v,
                                       const char *name, void *opaque,
@@ -77,6 +79,21 @@ static void rk3539_set_dwc3_test_host(Object *obj, Visitor *v,
                                       Error **errp)
 {
     visit_type_bool(v, name, &rk3539_dwc3_test_host, errp);
+}
+
+static void rk3539_get_usbip_server(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    bool value = rk3539_usbip_server;
+    visit_type_bool(v, name, &value, errp);
+}
+
+static void rk3539_set_usbip_server(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    visit_type_bool(v, name, &rk3539_usbip_server, errp);
 }
 #define RK3539_GIC_SPIS     256 /* EVB FIQ debugger signal is SPI 243. */
 #define RK3539_GIC_CPU_IFS  4
@@ -584,6 +601,12 @@ static void rk3539_init(MachineState *ms)
          * stick's 32-bit MMIO and the GPU window at 0xfb000000. */
         sysbus_mmio_map(SYS_BUS_DEVICE(peer), 0, 0x200000000ULL);
     }
+    if (rk3539_usbip_server) {
+        DeviceState *usbip = qdev_new("rk-usbip-bridge");
+
+        usbip->id = g_strdup("rk3539-usbip");
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(usbip), &error_fatal);
+    }
     ehci = SYS_BUS_DEVICE(qdev_new("platform-ehci-usb"));
     ohci = SYS_BUS_DEVICE(qdev_new("sysbus-ohci"));
     sysbus_realize_and_unref(ehci, &error_fatal);
@@ -665,5 +688,11 @@ static void rk3539_machine_init(MachineClass *mc)
                               rk3539_set_dwc3_test_host, NULL, NULL);
     object_class_property_set_description(oc, "dwc3-test-host",
         "Create a synthetic xHCI peer for DWC3 gadget testing");
+    object_class_property_add(oc, "usbip-server", "bool",
+                              rk3539_get_usbip_server,
+                              rk3539_set_usbip_server, NULL, NULL);
+    object_class_property_set_description(oc, "usbip-server",
+        "Create a USB/IP server bridge exporting the OTG gadget "
+        "(bus rk3539-usbip.0, 127.0.0.1:3240)");
 }
 DEFINE_MACHINE("rk3539", rk3539_machine_init)
