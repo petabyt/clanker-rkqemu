@@ -2046,6 +2046,9 @@ static const RkStubBlock rk_stub_blocks[] = {
      */
     { .name = "npu", .base = 0xfdab0000, .size = 0x30000 },
     { .name = "codecs", .base = 0xfdb50000, .size = 0x60000 },
+    /* The vendor soft CCU scheduler programs these registers before starting
+     * a core directly. Hardware-linked dispatch is not modeled. */
+    { .name = "vdec-ccu", .base = 0xfdc30000, .size = 0x100 },
     { .name = "vdec", .base = 0xfdc38000, .size = 0xd000 },
     { .name = "av1", .base = 0xfdc70000, .size = 0x1000 },
     /* av1-iommu (fdca0000) is verisilicon compat, not rk_iommu; leave

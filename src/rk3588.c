@@ -1038,7 +1038,7 @@ static uint64_t rk3588_xhci_caps_read(void *opaque, hwaddr off, unsigned size)
     case 0x00: return 0x01000020;
     case 0x04: return 0x01000120; /* one port, interrupter, 32 slots */
     case 0x08: return 0x0000000f;
-    case 0x10: return 1;          /* 64-bit addressing, 32-byte contexts */
+    case 0x10: return 0x0c000001; /* xECP at +0x3000, 64-bit addressing */
     case 0x14: return 0x2000;
     case 0x18: return 0x1000;
     default: return 0;
@@ -1051,6 +1051,23 @@ static const MemoryRegionOps rk3588_xhci_caps_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static uint64_t rk3588_xhci_protocol_read(void *opaque, hwaddr off,
+                                         unsigned size)
+{
+    switch (off) {
+    case 0: return 0x02000002; /* USB 2.0 supported protocol, last capability */
+    case 4: return 0x20425355; /* "USB " */
+    case 8: return 0x00000101; /* port 1, one port */
+    default: return 0;
+    }
+}
+
+static const MemoryRegionOps rk3588_xhci_protocol_ops = {
+    .read = rk3588_xhci_protocol_read,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void rk3588_create_sram_xhci(DeviceState *gic)
 {
     DeviceState *dev = qdev_new("sysbus-xhci");
@@ -1059,6 +1076,7 @@ static void rk3588_create_sram_xhci(DeviceState *gic)
     MemoryRegion *oper = g_new0(MemoryRegion, 1);
     MemoryRegion *runtime = g_new0(MemoryRegion, 1);
     MemoryRegion *doorbell = g_new0(MemoryRegion, 1);
+    MemoryRegion *protocol = g_new0(MemoryRegion, 1);
 
     dev->id = g_strdup("usb-a");
     qdev_prop_set_uint32(dev, "p2", 1);
@@ -1084,6 +1102,10 @@ static void rk3588_create_sram_xhci(DeviceState *gic)
                                         runtime, 1);
     memory_region_add_subregion_overlap(get_system_memory(), 0xfc402000,
                                         doorbell, 1);
+    memory_region_init_io(protocol, OBJECT(dev), &rk3588_xhci_protocol_ops,
+                          NULL, "rk3588-usba-protocol", 0x10);
+    memory_region_add_subregion_overlap(get_system_memory(), 0xfc403000,
+                                        protocol, 1);
 }
 
 static void rk3588_create_usb(DeviceState *gic)

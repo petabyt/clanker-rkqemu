@@ -23,14 +23,14 @@ index 4445f16..3c86624 100644
      bool
      default y
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index bcc068d..4c719ec 100644
+index bcc068d..f638ce6 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -12,6 +12,8 @@ arm_common_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx.c', 'npcm7xx_b
  arm_common_ss.add(when: 'CONFIG_NPCM8XX', if_true: files('npcm8xx.c', 'npcm8xx_boards.c'))
  arm_common_ss.add(when: 'CONFIG_REALVIEW', if_true: files('realview.c'))
  arm_common_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
-+arm_common_ss.add(when: 'CONFIG_RK3588', if_true: files('rk3588/rk3528.c', 'rk3588/rk3568.c', 'rk3588/rk3588.c', 'rk3588/dw-apb-uart.c', 'rk3588/rk3588-stubs.c', 'rk3588/rk3588-display.c', 'rk3588/rk3588-dwmshc.c', 'rk3588/rk3588-crypto.c', 'rk3588/rk3588-ddr.c', 'rk3588/rk3588-vop2.c', 'rk3588/rk3588-hdmi.c', 'rk3588/rk3588-edp.c', 'rk3588/rk3588-edp.c', 'rk3588/rk3588-sdhci.c', 'rk3588/rk3588-timer.c', 'rk3588/rk3588-wdt.c', 'rk3588/rk3588-iommu.c', 'rk3588/rk3588-i2c.c', 'rk3588/rk3588-i2chid.c', 'rk3588/rk3588-spi.c', 'rk3588/rk3588-sfc.c'))
++arm_common_ss.add(when: 'CONFIG_RK3588', if_true: files('rk3588/rk3528.c', 'rk3588/rk3568.c', 'rk3588/rk3588.c', 'rk3588/dw-apb-uart.c', 'rk3588/rk3588-stubs.c', 'rk3588/rk3588-display.c', 'rk3588/rk3588-dwmshc.c', 'rk3588/rk3588-crypto.c', 'rk3588/rk3588-ddr.c', 'rk3588/rk3588-vop2.c', 'rk3588/rk3588-hdmi.c', 'rk3588/rk3588-edp.c', 'rk3588/rk3588-edp.c', 'rk3588/rk3588-sdhci.c', 'rk3588/rk3588-timer.c', 'rk3588/rk3588-wdt.c', 'rk3588/rk3588-iommu.c', 'rk3588/rk3588-i2c.c', 'rk3588/rk3588-i2chid.c', 'rk3588/rk3588-spi.c', 'rk3588/rk3588-sfc.c', 'rk3588/rk3588-usbip.c'))
 +arm_common_ss.add(when: 'CONFIG_RK3588', if_true: files('rk3588/rk3588-vdec.c', 'rk3588/rk3539.c', 'rk3588/rk3539-otp.c', 'rk3588/rk3539-rkce.c', 'rk3588/rk3539-rng.c', 'rk3588/rk3539-saradc.c'))
  arm_common_ss.add(when: 'CONFIG_STELLARIS', if_true: files('stellaris.c'))
  arm_common_ss.add(when: 'CONFIG_STM32VLDISCOVERY', if_true: files('stm32vldiscovery.c'))
@@ -63,6 +63,202 @@ index 545e0b5..dfbc884 100644
      { INFO("w25q80",      0xef5014,      0,  64 << 10,  16, ER_4K) },
      { INFO("w25q80bl",    0xef4014,      0,  64 << 10,  16, ER_4K),
        .sfdp_read = m25p80_sfdp_w25q80bl },
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 270fbaa..ec58b10 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -109,10 +109,16 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
+     g->req_state[idx].x = info->xoff;
+     g->req_state[idx].y = info->yoff;
+     g->req_state[idx].refresh_rate = info->refresh_rate;
+-    g->req_state[idx].width = info->width;
+-    g->req_state[idx].height = info->height;
+     g->req_state[idx].width_mm = info->width_mm;
+     g->req_state[idx].height_mm = info->height_mm;
++    /* RKQEMU: the window geometry follows the host window, which makes the
++     * guest chase every resize (and shrinks a fresh 1920x1080 boot down to
++     * whatever the first window size is).  The configured xres/yres stay
++     * the advertised preferred mode; the display scales to the window. */
++    if (!g->req_state[idx].width && !g->req_state[idx].height) {
++        g->req_state[idx].width = info->width;
++        g->req_state[idx].height = info->height;
++    }
+ 
+     if (info->width && info->height) {
+         g->enabled_output_bitmask |= (1 << idx);
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index f455710..54f8cb9 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -21,6 +21,7 @@
+ #include "hw/virtio/virtio-gpu-pixman.h"
+ 
+ #include "ui/egl-helpers.h"
++#include "ui/surface.h"
+ 
+ #include <virglrenderer.h>
+ 
+@@ -548,21 +549,160 @@ static void virtio_gpu_rect_update(VirtIOGPU *g, int idx, int x, int y,
+     qemu_console_gl_update(g->parent_obj.scanout[idx].con, x, y, width, height);
+ }
+ 
++/* RKQEMU: mirror the virgl scanout resource into the 2D console surface.
++ * Some host GL stacks lose the scanout between the shared texture and the
++ * display blit (the window keeps a stale frame), while reading the resource
++ * through virgl's own transfer path is reliable.  Copying that readback into
++ * the console surface lets every 2D display present the frame without the
++ * GL blit. */
++/* RKQEMU: set once the scanout mirror has successfully filled the console
++ * surface.  Display backends whose own GL flush path would overwrite that
++ * surface (egl-headless's scanout flush blit+read) check this and stay out
++ * of the way; the mirror's virgl transfer-read is the reliable readback. */
++bool rk_virgl_mirror_active;
++
++static void rk_scanout_mirror(VirtIOGPU *g, int idx, uint32_t resource_id)
++{
++    struct virtio_gpu_virgl_resource *res;
++    QemuConsole *con;
++    DisplaySurface *surface;
++    struct virtio_gpu_box box;
++    uint8_t *bounce;
++    struct iovec iov;
++    uint32_t w, h;
++
++    if (getenv("RKQEMU_GTK_NATIVE_SCANOUT")) {
++        return;
++    }
++    res = virtio_gpu_virgl_find_resource(g, resource_id);
++    con = g->parent_obj.scanout[idx].con;
++    if (!res || !con) {
++        return;
++    }
++    w = res->base.width;
++    h = res->base.height;
++    surface = qemu_console_surface(con);
++    if (!surface || surface_format(surface) != PIXMAN_x8r8g8b8 ||
++        surface_width(surface) != (int)w ||
++        surface_height(surface) != (int)h) {
++        /* RKQEMU: while a GL scanout is active qemu_console_surface()
++         * returns NULL (the console tracks a texture instead), and
++         * qemu_console_resize() early-returns when the reported
++         * dimensions already match, so the only way to give the 2D
++         * displays (gtk surface texture, VNC) a real surface is to
++         * install one directly.  This also follows the guest's mode
++         * like a monitor mode switch whenever its scanout rect differs
++         * from the flushed resource size. */
++        DisplaySurface *fresh = qemu_create_displaysurface(w, h);
++
++        if (!fresh) {
++            return;
++        }
++        qemu_console_set_surface(con, fresh);
++        surface = qemu_console_surface(con);
++    }
++    if (!surface || surface_format(surface) != PIXMAN_x8r8g8b8 ||
++        surface_width(surface) != (int)w ||
++        surface_height(surface) != (int)h) {
++        static unsigned skipped;
++        if ((skipped++ % 60) == 0) {
++            fprintf(stderr, "RKQEMU mirror #%u skipped: res %ux%u vs "
++                    "surface %ux%u\n", skipped, w, h,
++                    surface ? surface_width(surface) : 0,
++                    surface ? surface_height(surface) : 0);
++        }
++        return;
++    }
++    bounce = g_malloc(h * w * 4);
++    iov.iov_base = bounce;
++    iov.iov_len = h * w * 4;
++    box.x = box.y = box.z = 0;
++    box.w = w;
++    box.h = h;
++    box.d = 1;
++    if (virgl_renderer_transfer_read_iov(resource_id, 0, 0, 0, 0,
++                                         (struct virgl_box *)&box, 0,
++                                         &iov, 1) != 0) {
++        g_free(bounce);
++        return;
++    }
++    {
++        uint8_t *dst = surface_data(surface);
++        uint64_t sum = 0;
++        unsigned n = 0;
++        uint32_t row = h / 2;
++
++        for (row = 0; row < h; row++) {
++            memcpy(dst + row * surface_stride(surface), bounce + row * w * 4, w * 4);
++        }
++        for (uint32_t col = 0; col + 3 < w * 4; col += 64) {
++            sum += bounce[(h / 2) * w * 4 + col];
++            n++;
++        }
++        g_free(bounce);
++        rk_virgl_mirror_active = true;
++        {
++            static unsigned mirrored;
++            if ((mirrored++ % 60) == 0) {
++                fprintf(stderr, "RKQEMU mirror #%u res=%u %ux%u surface=%ux%u "
++                        "center mean=%u\n", mirrored, resource_id, w, h,
++                        surface_width(surface), surface_height(surface),
++                        n ? (unsigned)(sum / n) : 0);
++            }
++        }
++    }
++    qemu_console_update(con, 0, 0, w, h);
++}
++
+ static void virgl_cmd_resource_flush(VirtIOGPU *g,
+                                      struct virtio_gpu_ctrl_command *cmd)
+ {
+     struct virtio_gpu_resource_flush rf;
++    static unsigned flush_dbg;
+     int i;
+ 
+     VIRTIO_GPU_FILL_CMD(rf);
+     trace_virtio_gpu_cmd_res_flush(rf.resource_id,
+                                    rf.r.width, rf.r.height, rf.r.x, rf.r.y);
+ 
++    if ((flush_dbg++ % 240) == 0 && rf.resource_id) {
++        struct virtio_gpu_box box;
++        uint8_t strip[64 * 4];
++        struct iovec iov = { .iov_base = strip, .iov_len = sizeof(strip) };
++        struct virtio_gpu_virgl_resource *res =
++            virtio_gpu_virgl_find_resource(g, rf.resource_id);
++
++        if (res && res->base.width >= 64 && res->base.height >= 1) {
++            box.x = res->base.width / 2 - 32;
++            box.y = res->base.height / 2;
++            box.z = 0;
++            box.w = 64;
++            box.h = 1;
++            box.d = 1;
++            memset(strip, 0, sizeof(strip));
++            virgl_renderer_transfer_read_iov(rf.resource_id, 0, 0, 0, 0,
++                                             (struct virgl_box *)&box, 0,
++                                             &iov, 1);
++            {
++                unsigned mean = 0;
++                int j;
++
++                for (j = 0; j < 64 * 4; j++) {
++                    mean += strip[j];
++                }
++                fprintf(stderr, "RKQEMU resdbg #%u res=%u %ux%u center strip "
++                        "mean=%u\n", flush_dbg, rf.resource_id,
++                        res->base.width, res->base.height, mean / (64 * 4));
++            }
++        }
++    }
++
+     for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
+         if (g->parent_obj.scanout[i].resource_id != rf.resource_id) {
+             continue;
+         }
+         virtio_gpu_rect_update(g, i, rf.r.x, rf.r.y, rf.r.width, rf.r.height);
++        rk_scanout_mirror(g, i, rf.resource_id);
+     }
+ }
+ 
 diff --git a/hw/pci-host/designware.c b/hw/pci-host/designware.c
 index 00c9449..6dfeedd 100644
 --- a/hw/pci-host/designware.c
@@ -540,3 +736,212 @@ index 14f1481..7345beb 100644
          obj = object_property_get_link(OBJECT(con),
                                         "device", &error_abort);
          if (DEVICE(obj) != dev) {
+diff --git a/ui/egl-headless.c b/ui/egl-headless.c
+index c3f319c..460b75b 100644
+--- a/ui/egl-headless.c
++++ b/ui/egl-headless.c
+@@ -7,6 +7,10 @@
+ #include "ui/egl-context.h"
+ #include "ui/shader.h"
+ 
++/* RKQEMU: set by the virtio-gpu scanout mirror once it owns the console
++ * surface; see virtio-gpu-virgl.c. */
++extern bool rk_virgl_mirror_active;
++
+ typedef struct egl_dpy {
+     DisplayChangeListener dcl;
+     DisplayGLCtx *ctx;
+@@ -157,6 +161,14 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
++    /* RKQEMU: once the virtio-gpu scanout mirror owns the console surface,
++     * this blit+read would only overwrite it through the host GL path that
++     * loses video frames on some hosts.  The mirror's transfer-read feeds
++     * the surface and calls qemu_console_update itself. */
++    if (rk_virgl_mirror_active) {
++        return;
++    }
++
+     if (!edpy->guest_fb.texture || !edpy->ds) {
+         return;
+     }
+diff --git a/ui/gtk-egl.c b/ui/gtk-egl.c
+index 0eec068..588e967 100644
+--- a/ui/gtk-egl.c
++++ b/ui/gtk-egl.c
+@@ -26,12 +26,35 @@
+ 
+ static void gtk_egl_set_scanout_mode(VirtualConsole *vc, bool scanout)
+ {
+-    if (vc->gfx.scanout_mode == scanout) {
++    if (getenv("RKQEMU_GTK_NATIVE_SCANOUT")) {
++        if (vc->gfx.scanout_mode == scanout) {
++            return;
++        }
++        vc->gfx.scanout_mode = scanout;
++        if (!scanout) {
++            eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
++                           vc->gfx.esurface, vc->gfx.ectx);
++            egl_fb_destroy(&vc->gfx.guest_fb);
++            if (vc->gfx.surface) {
++                surface_gl_destroy_texture(vc->gfx.gls, vc->gfx.ds);
++                surface_gl_create_texture(vc->gfx.gls, vc->gfx.ds);
++            }
++        }
+         return;
+     }
+-
+-    vc->gfx.scanout_mode = scanout;
+-    if (!vc->gfx.scanout_mode) {
++    /* RKQEMU: never enter scanout mode.  The 2D console surface is kept
++     * current by the scanout mirror in virtio-gpu-virgl.c (a virgl
++     * transfer-read of the scanout resource), so the window always
++     * presents through the standard surface-texture path.  Staying out of
++     * scanout mode also keeps update/switch/draw consistent: in scanout
++     * mode gd_egl_update only flushes the guest_fb blit and the surface
++     * texture is never refreshed, which presents a stale or blank window
++     * on hosts where that blit is unreliable. */
++    if (!scanout) {
++        if (!vc->gfx.scanout_mode) {
++            return;
++        }
++        vc->gfx.scanout_mode = false;
+         eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
+                        vc->gfx.esurface, vc->gfx.ectx);
+         egl_fb_destroy(&vc->gfx.guest_fb);
+@@ -61,6 +84,12 @@ void gd_egl_init(VirtualConsole *vc)
+         (vc->gfx.ectx, (EGLNativeWindowType)x11_window);
+ 
+     assert(vc->gfx.esurface);
++    /* RKQEMU: never let eglSwapBuffers throttle on presentation feedback.
++     * Under XWayland a blocking swap stalls QEMU's GTK draw loop and the
++     * window freezes on a stale frame while the guest keeps rendering. */
++    eglMakeCurrent(qemu_egl_display, vc->gfx.esurface, vc->gfx.esurface,
++                   vc->gfx.ectx);
++    eglSwapInterval(qemu_egl_display, 0);
+ }
+ 
+ void gd_egl_draw(VirtualConsole *vc)
+@@ -83,10 +112,20 @@ void gd_egl_draw(VirtualConsole *vc)
+     pw = ww * gs;
+     ph = wh * gs;
+ 
++    /* RKQEMU: with gtk_egl_set_scanout_mode never enabling scanout mode,
++     * this always presents the 2D console surface that the mirror in
++     * virtio-gpu-virgl.c keeps current; the virgl scanout blit stays
++     * unused for presentation (the GL context is only needed for virgl
++     * itself). */
+     if (vc->gfx.scanout_mode) {
+ #ifdef CONFIG_GBM
+         if (dmabuf) {
+             if (!vc->gfx.draw_submitted) {
++                static unsigned early;
++                if ((early++ % 60) == 0) {
++                    fprintf(stderr, "RKQEMU draw_early_return #%u "
++                            "(draw not submitted)\n", early);
++                }
+                 return;
+             } else {
+                 vc->gfx.draw_submitted = false;
+@@ -106,10 +145,19 @@ void gd_egl_draw(VirtualConsole *vc)
+ 
+ #ifdef CONFIG_GBM
+         if (dmabuf) {
++            static unsigned waits;
++            if ((waits++ % 60) == 0) {
++                fprintf(stderr, "RKQEMU draw_wait_sync #%u sync=%p\n", waits,
++                        (void *)sync);
++            }
+             gd_gl_wait_sync(vc, sync);
+         }
+ #endif
+     } else {
++        static unsigned legacy;
++        if ((legacy++ % 60) == 0) {
++            fprintf(stderr, "RKQEMU draw_legacy #%u scanout_mode off\n", legacy);
++        }
+         eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
+                        vc->gfx.esurface, vc->gfx.ectx);
+ 
+@@ -260,6 +308,7 @@ void gd_egl_scanout_dmabuf(DisplayChangeListener *dcl,
+                            QemuDmaBuf *dmabuf)
+ {
+ #ifdef CONFIG_GBM
++    static unsigned count;
+     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
+     uint32_t x, y, width, height, backing_width, backing_height, texture;
+     bool y0_top;
+@@ -267,6 +316,15 @@ void gd_egl_scanout_dmabuf(DisplayChangeListener *dcl,
+     eglMakeCurrent(qemu_egl_display, vc->gfx.esurface,
+                    vc->gfx.esurface, vc->gfx.ectx);
+ 
++    if ((count++ % 60) == 0) {
++        fprintf(stderr, "RKQEMU scanout_dmabuf #%u %ux%u fourcc=%x mod=%llx "
++                "allow_fences=%d\n", count,
++                qemu_dmabuf_get_width(dmabuf), qemu_dmabuf_get_height(dmabuf),
++                qemu_dmabuf_get_fourcc(dmabuf),
++                (unsigned long long)qemu_dmabuf_get_modifier(dmabuf),
++                qemu_dmabuf_get_allow_fences(dmabuf));
++    }
++
+     egl_dmabuf_import_texture(dmabuf);
+     texture = qemu_dmabuf_get_texture(dmabuf);
+     if (!texture) {
+@@ -386,9 +444,43 @@ EGLSyncKHR gd_egl_scanout_flush(DisplayChangeListener *dcl,
+         egl_fb_blit(&vc->gfx.win_fb, &vc->gfx.guest_fb, !vc->gfx.y0_top);
+     }
+ 
++    /* RKQEMU: read the guest_fb texture in THIS context and compare with the
++     * virgl ctx-0 view logged by resdbg, to catch cross-context invisibility. */
++    {
++        static unsigned blit_dbg;
++
++        if ((blit_dbg++ % 600) == 0 && vc->gfx.guest_fb.texture) {
++            unsigned char strip[64 * 4];
++            unsigned mean = 0;
++            int i;
++
++            unsigned char *image;
++
++            memset(strip, 0, sizeof(strip));
++            glBindTexture(GL_TEXTURE_2D, vc->gfx.guest_fb.texture);
++            image = g_malloc(fbw * fbh * 4);
++            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, image);
++            memcpy(strip, image + (fbh / 2) * fbw * 4 + (fbw / 2 - 32) * 4,
++                   MIN(64, fbw) * 4);
++            g_free(image);
++            for (i = 0; i < 64 * 4; i += 4) {
++                mean += (strip[i] + strip[i + 1] + strip[i + 2]) / 3;
++            }
++            fprintf(stderr, "RKQEMU guesttex #%u tex %u %ux%u center "
++                    "mean=%u\n", blit_dbg, vc->gfx.guest_fb.texture,
++                    fbw, fbh, mean / 64);
++        }
++    }
++
+ #ifdef CONFIG_GBM
+     if (vc->gfx.guest_fb.dmabuf) {
+         sync = egl_create_sync();
++        if (!sync) {
++            static unsigned nosync;
++            if ((nosync++ % 60) == 0) {
++                fprintf(stderr, "RKQEMU scanout_flush no EGL sync #%u\n", nosync);
++            }
++        }
+     }
+ #endif
+ 
+@@ -402,7 +494,12 @@ void gd_egl_flush(DisplayChangeListener *dcl,
+ {
+     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
+     GtkWidget *area = vc->gfx.drawing_area;
++    static unsigned flushes;
+ 
++    if ((flushes++ % 60) == 0) {
++        fprintf(stderr, "RKQEMU flush #%u dmabuf=%p submitted=%d\n", flushes,
++                (void *)vc->gfx.guest_fb.dmabuf, vc->gfx.draw_submitted);
++    }
+     if (vc->gfx.guest_fb.dmabuf && !vc->gfx.draw_submitted) {
+         vc->gfx.draw_submitted = true;
+         gtk_egl_set_scanout_mode(vc, true);
