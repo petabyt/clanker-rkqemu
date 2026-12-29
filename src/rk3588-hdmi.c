@@ -15,6 +15,8 @@
  *  - HPD does not involve this MMIO window at all: the glue reads the
  *    level from sys_grf 0x384 bit16 (stub read hook) and the hpd IRQ is
  *    never asserted (the "monitor" is plugged before power-on).
+ *  - an opt-in virtual TV (logical address 0) accepts remote taps from
+ *    the CEC bus device or a host chardev.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -22,7 +24,9 @@
 #include "qemu/osdep.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/core/irq.h"
+#include "chardev/char-fe.h"
 #include "qemu/module.h"
 #include "rk3588-hdmi.h"
 
@@ -55,6 +59,22 @@
 #define I2CM_RDDATA_0_3     0x010c
 
 #define DDC_ADDR            0x50
+
+/* DW HDMI QP CEC (dw-hdmi-qp-cec.c). Frame counts are length minus one. */
+#define CEC_TX_CONTROL      0x1000
+#define CEC_ADDR            0x100c
+#define CEC_TX_DATA         0x1024
+#define CEC_RX_CNT          0x1040
+#define CEC_RX_DATA         0x1044
+#define CEC_LOCK_CONTROL    0x1054
+#define CEC_INT_STATUS      0x4000
+#define CEC_INT_MASK_N      0x4004
+#define CEC_INT_CLEAR       0x4008
+#define CEC_DONE            (1u << 0)
+#define CEC_NACK            (1u << 1)
+#define CEC_EOM             (1u << 11)
+#define CEC_PRESSED         0x44
+#define CEC_RELEASED        0x45
 
 /*
  * Fixed EDID: 128-byte base block, EDID 1.3 digital ("QEMU rk3588",
@@ -97,7 +117,23 @@ struct RkHdmiState {
     uint32_t i2c_status;               /* MAINUNIT_1_INT_STATUS bits */
     uint32_t i2c_mask_n;               /* MAINUNIT_1_INT_MASK_N bits */
     bool hdmi_sink;
+    CharFrontend cec_remote;
+    bool cec_socket;
+    bool cec_keyboard;
+    bool cec_rx_locked;
+    uint8_t cec_hold_dest;
+    uint8_t cec_release_dest;          /* 0 means no queued release */
 };
+
+static bool rk_hdmi_cec_enabled(struct RkHdmiState *s)
+{
+    return s->cec_socket || s->cec_keyboard;
+}
+
+void rk_hdmi_cec_set_keyboard(struct RkHdmiState *s, bool enabled)
+{
+    s->cec_keyboard = enabled;
+}
 
 /* CTA extension: VIC 16 and HDMI Licensing VSDB (OUI 000c03). */
 static const uint8_t rk_hdmi_cta[128] = {
@@ -107,7 +143,7 @@ static const uint8_t rk_hdmi_cta[128] = {
 
 static uint8_t rk_hdmi_edid_byte(struct RkHdmiState *s, unsigned int index)
 {
-    if (s->hdmi_sink) {
+    if (s->hdmi_sink || rk_hdmi_cec_enabled(s)) {
         if (index == 126) {
             return 1;
         }
@@ -115,6 +151,15 @@ static uint8_t rk_hdmi_edid_byte(struct RkHdmiState *s, unsigned int index)
             return 0xc9;
         }
         if (index >= 128 && index < 256) {
+            if (rk_hdmi_cec_enabled(s)) {
+                /* HDMI VSDB: guest on TV port 1 (1.0.0.0). */
+                if (index == 128 + 10) {
+                    return 0x10;
+                }
+                if (index == 255) {
+                    return 0x9a;
+                }
+            }
             return rk_hdmi_cta[index - 128];
         }
     }
@@ -126,6 +171,158 @@ static void rk_hdmi_update_main_irq(struct RkHdmiState *s)
 {
     qemu_set_irq(s->main_irq, !!(s->i2c_status & s->i2c_mask_n &
                                  MAINUNIT_1_I2CM_IRQ));
+}
+
+static void rk_hdmi_cec_update_irq(struct RkHdmiState *s)
+{
+    qemu_set_irq(s->cec_irq, !!(s->regs[CEC_INT_STATUS / 4] &
+                               s->regs[CEC_INT_MASK_N / 4]));
+}
+
+static void rk_hdmi_cec_rx(struct RkHdmiState *s, unsigned int dest,
+                           uint8_t opcode, uint8_t button)
+{
+    memset(&s->regs[CEC_RX_DATA / 4], 0, 16);
+    s->regs[CEC_RX_DATA / 4] = dest | (opcode << 8) | (button << 16);
+    s->regs[CEC_RX_CNT / 4] = opcode == CEC_PRESSED ? 2 : 1;
+    s->cec_rx_locked = true;
+    s->regs[CEC_INT_STATUS / 4] |= CEC_EOM;
+    rk_hdmi_cec_update_irq(s);
+}
+
+static void rk_hdmi_cec_next(struct RkHdmiState *s)
+{
+    unsigned int dest = s->cec_release_dest;
+
+    /* Do not replace the first frame until the guest has acked and unlocked. */
+    if (!dest || s->cec_rx_locked || (s->regs[CEC_INT_STATUS / 4] & CEC_EOM)) {
+        return;
+    }
+    s->cec_release_dest = 0;
+    if (s->regs[CEC_ADDR / 4] & (1u << dest)) {
+        rk_hdmi_cec_rx(s, dest, CEC_RELEASED, 0);
+    }
+}
+
+static void rk_hdmi_cec_write(struct RkHdmiState *s, hwaddr offset,
+                              uint32_t value)
+{
+    switch (offset) {
+    case CEC_TX_CONTROL:
+        if (value & 1) {
+            unsigned int dest = s->regs[CEC_TX_DATA / 4] & 0xf;
+
+            /* Only the virtual TV occupies an address; polls of others NACK. */
+            s->regs[CEC_INT_STATUS / 4] |= dest == 0 || dest == 15 ?
+                                          CEC_DONE : CEC_NACK;
+            rk_hdmi_cec_update_irq(s);
+        }
+        break;
+    case CEC_RX_CNT:
+    case CEC_RX_DATA ... CEC_RX_DATA + 12:
+    case CEC_INT_STATUS:
+        break;
+    case CEC_LOCK_CONTROL:
+        if (value & 1) {
+            s->cec_rx_locked = false;
+            rk_hdmi_cec_next(s);
+        }
+        break;
+    case CEC_INT_CLEAR:
+        s->regs[CEC_INT_STATUS / 4] &= ~value;
+        rk_hdmi_cec_update_irq(s);
+        rk_hdmi_cec_next(s);
+        break;
+    case CEC_INT_MASK_N:
+        s->regs[offset / 4] = value;
+        rk_hdmi_cec_update_irq(s);
+        break;
+    default:
+        s->regs[offset / 4] = value;
+        break;
+    }
+}
+
+static int rk_hdmi_cec_can_receive(void *opaque)
+{
+    return 1;
+}
+
+static uint8_t rk_hdmi_cec_command(struct RkHdmiState *s, bool tap,
+                                   uint8_t button)
+{
+    uint32_t addresses = s->regs[CEC_ADDR / 4] & 0x7ffe;
+    unsigned int dest;
+
+    if (!addresses) {
+        return 'W';
+    }
+    if (s->cec_hold_dest || s->cec_rx_locked ||
+        (s->regs[CEC_INT_STATUS / 4] & CEC_EOM)) {
+        return 'B';
+    }
+    if (!tap) {
+        return 'R';
+    }
+    dest = ctz32(addresses);
+    s->cec_release_dest = dest;
+    rk_hdmi_cec_rx(s, dest, CEC_PRESSED, button);
+    return 'K';
+}
+
+bool rk_hdmi_cec_press(struct RkHdmiState *s, uint8_t button, bool repeat)
+{
+    uint32_t addresses = s->regs[CEC_ADDR / 4] & 0x7ffe;
+    unsigned int dest = s->cec_hold_dest;
+
+    if (s->cec_rx_locked || s->cec_release_dest ||
+        (s->regs[CEC_INT_STATUS / 4] & CEC_EOM)) {
+        return false;
+    }
+    if (repeat ? (!dest || !(addresses & (1u << dest))) : (dest || !addresses)) {
+        return false;
+    }
+    if (!repeat) {
+        dest = ctz32(addresses);
+        s->cec_hold_dest = dest;
+    }
+    rk_hdmi_cec_rx(s, dest, CEC_PRESSED, button);
+    return true;
+}
+
+void rk_hdmi_cec_release(struct RkHdmiState *s)
+{
+    if (s->cec_hold_dest) {
+        s->cec_release_dest = s->cec_hold_dest;
+        s->cec_hold_dest = 0;
+        rk_hdmi_cec_next(s);
+    }
+}
+
+static void rk_hdmi_cec_receive(void *opaque, const uint8_t *buf, int size)
+{
+    struct RkHdmiState *s = opaque;
+    uint8_t reply, button;
+
+    for (int i = 0; i < size; i++) {
+        switch (buf[i]) {
+        case '?':
+            reply = rk_hdmi_cec_command(s, false, 0);
+            goto respond;
+        case 'o': button = 0x00; break;
+        case 'u': button = 0x01; break;
+        case 'd': button = 0x02; break;
+        case 'l': button = 0x03; break;
+        case 'r': button = 0x04; break;
+        case 'b': button = 0x0d; break;
+        default:
+            reply = 'E';
+            goto respond;
+        }
+        reply = rk_hdmi_cec_command(s, true, button);
+    respond:
+        qemu_chr_fe_write(&s->cec_remote, &reply, 1);
+    }
 }
 
 /*
@@ -185,6 +382,9 @@ static uint64_t rk_hdmi_read(void *opaque, hwaddr offset, unsigned size)
     if (offset == MAINUNIT_1_MASK_N) {
         return s->i2c_mask_n;
     }
+    if (rk_hdmi_cec_enabled(s) && offset == CEC_LOCK_CONTROL) {
+        return s->cec_rx_locked;
+    }
     return s->regs[offset / 4];
 }
 
@@ -194,6 +394,12 @@ static void rk_hdmi_write(void *opaque, hwaddr offset, uint64_t value,
     struct RkHdmiState *s = opaque;
 
     if (offset >= HDMI_REG_STORAGE || (offset & 3)) {
+        return;
+    }
+    if (rk_hdmi_cec_enabled(s) &&
+        ((offset >= CEC_TX_CONTROL && offset <= CEC_LOCK_CONTROL) ||
+         (offset >= CEC_INT_STATUS && offset <= CEC_INT_CLEAR))) {
+        rk_hdmi_cec_write(s, offset, value);
         return;
     }
 
@@ -246,7 +452,11 @@ static void rk_hdmi_reset_hold(Object *obj, ResetType type)
     memset(s->regs, 0, sizeof(s->regs));
     s->i2c_status = 0;
     s->i2c_mask_n = 0;
+    s->cec_rx_locked = false;
+    s->cec_hold_dest = 0;
+    s->cec_release_dest = 0;
     rk_hdmi_update_main_irq(s);
+    rk_hdmi_cec_update_irq(s);
 }
 
 static void rk_hdmi_realize(DeviceState *dev, Error **errp)
@@ -262,10 +472,17 @@ static void rk_hdmi_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(sbd, &s->earc_irq);
     sysbus_init_irq(sbd, &s->main_irq);
     sysbus_init_irq(sbd, &s->hpd_irq);
+    qbus_new(TYPE_RK_HDMI_CEC_BUS, dev, "hdmi-cec.0");
+    s->cec_socket = qemu_chr_fe_backend_connected(&s->cec_remote);
+    if (s->cec_socket) {
+        qemu_chr_fe_set_handlers(&s->cec_remote, rk_hdmi_cec_can_receive,
+                                 rk_hdmi_cec_receive, NULL, NULL, s, NULL, true);
+    }
 }
 
 static const Property rk_hdmi_properties[] = {
     DEFINE_PROP_BOOL("hdmi-sink", struct RkHdmiState, hdmi_sink, false),
+    DEFINE_PROP_CHR("cec-remote", struct RkHdmiState, cec_remote),
 };
 
 static void rk_hdmi_class_init(ObjectClass *oc, const void *data)
@@ -286,8 +503,20 @@ static const TypeInfo rk_hdmi_type = {
     .class_init = rk_hdmi_class_init,
 };
 
+static void rk_hdmi_cec_bus_class_init(ObjectClass *oc, const void *data)
+{
+    BUS_CLASS(oc)->max_dev = 1;
+}
+
+static const TypeInfo rk_hdmi_cec_bus_type = {
+    .name = TYPE_RK_HDMI_CEC_BUS,
+    .parent = TYPE_BUS,
+    .class_init = rk_hdmi_cec_bus_class_init,
+};
+
 static void rk_hdmi_register_types(void)
 {
     type_register_static(&rk_hdmi_type);
+    type_register_static(&rk_hdmi_cec_bus_type);
 }
 type_init(rk_hdmi_register_types)

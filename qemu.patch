@@ -23,14 +23,15 @@ index 4445f16..3c86624 100644
      bool
      default y
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index bcc068d..f638ce6 100644
+index bcc068d..0877375 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
-@@ -12,6 +12,8 @@ arm_common_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx.c', 'npcm7xx_b
+@@ -12,6 +12,9 @@ arm_common_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx.c', 'npcm7xx_b
  arm_common_ss.add(when: 'CONFIG_NPCM8XX', if_true: files('npcm8xx.c', 'npcm8xx_boards.c'))
  arm_common_ss.add(when: 'CONFIG_REALVIEW', if_true: files('realview.c'))
  arm_common_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
 +arm_common_ss.add(when: 'CONFIG_RK3588', if_true: files('rk3588/rk3528.c', 'rk3588/rk3568.c', 'rk3588/rk3588.c', 'rk3588/dw-apb-uart.c', 'rk3588/rk3588-stubs.c', 'rk3588/rk3588-display.c', 'rk3588/rk3588-dwmshc.c', 'rk3588/rk3588-crypto.c', 'rk3588/rk3588-ddr.c', 'rk3588/rk3588-vop2.c', 'rk3588/rk3588-hdmi.c', 'rk3588/rk3588-edp.c', 'rk3588/rk3588-edp.c', 'rk3588/rk3588-sdhci.c', 'rk3588/rk3588-timer.c', 'rk3588/rk3588-wdt.c', 'rk3588/rk3588-iommu.c', 'rk3588/rk3588-i2c.c', 'rk3588/rk3588-i2chid.c', 'rk3588/rk3588-spi.c', 'rk3588/rk3588-sfc.c', 'rk3588/rk3588-usbip.c'))
++arm_common_ss.add(when: 'CONFIG_RK3588', if_true: files('rk3588/rk3588-cec-remote.c'))
 +arm_common_ss.add(when: 'CONFIG_RK3588', if_true: files('rk3588/rk3588-vdec.c', 'rk3588/rk3539.c', 'rk3588/rk3539-otp.c', 'rk3588/rk3539-rkce.c', 'rk3588/rk3539-rng.c', 'rk3588/rk3539-saradc.c'))
  arm_common_ss.add(when: 'CONFIG_STELLARIS', if_true: files('stellaris.c'))
  arm_common_ss.add(when: 'CONFIG_STM32VLDISCOVERY', if_true: files('stm32vldiscovery.c'))
@@ -87,7 +88,7 @@ index 270fbaa..ec58b10 100644
      if (info->width && info->height) {
          g->enabled_output_bitmask |= (1 << idx);
 diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
-index f455710..54f8cb9 100644
+index f455710..fe4972c 100644
 --- a/hw/display/virtio-gpu-virgl.c
 +++ b/hw/display/virtio-gpu-virgl.c
 @@ -21,6 +21,7 @@
@@ -98,7 +99,7 @@ index f455710..54f8cb9 100644
  
  #include <virglrenderer.h>
  
-@@ -548,21 +549,160 @@ static void virtio_gpu_rect_update(VirtIOGPU *g, int idx, int x, int y,
+@@ -548,21 +549,161 @@ static void virtio_gpu_rect_update(VirtIOGPU *g, int idx, int x, int y,
      qemu_console_gl_update(g->parent_obj.scanout[idx].con, x, y, width, height);
  }
  
@@ -218,7 +219,8 @@ index f455710..54f8cb9 100644
      trace_virtio_gpu_cmd_res_flush(rf.resource_id,
                                     rf.r.width, rf.r.height, rf.r.x, rf.r.y);
  
-+    if ((flush_dbg++ % 240) == 0 && rf.resource_id) {
++    if (getenv("RKQEMU_SCANOUT_READBACK_DEBUG") &&
++        (flush_dbg++ % 240) == 0 && rf.resource_id) {
 +        struct virtio_gpu_box box;
 +        uint8_t strip[64 * 4];
 +        struct iovec iov = { .iov_base = strip, .iov_len = sizeof(strip) };
@@ -594,6 +596,18 @@ index 55ceaee..d93ccac 100644
  
      default:
          qemu_log_mask(LOG_GUEST_ERROR,
+diff --git a/include/ui/input.h b/include/ui/input.h
+index a1560ca..3231261 100644
+--- a/include/ui/input.h
++++ b/include/ui/input.h
+@@ -43,6 +43,7 @@ struct QemuInputHandler {
+     uint32_t               mask;
+     QemuInputHandlerEvent  event;
+     QemuInputHandlerSync   sync;
++    bool                   fallback;
+ };
+ 
+ G_GNUC_WARN_UNUSED_RESULT
 diff --git a/target/arm/cpu.h b/target/arm/cpu.h
 index 06ebed4..466a400 100644
 --- a/target/arm/cpu.h
@@ -767,7 +781,7 @@ index c3f319c..460b75b 100644
          return;
      }
 diff --git a/ui/gtk-egl.c b/ui/gtk-egl.c
-index 0eec068..588e967 100644
+index 0eec068..98ff449 100644
 --- a/ui/gtk-egl.c
 +++ b/ui/gtk-egl.c
 @@ -26,12 +26,35 @@
@@ -892,12 +906,12 @@ index 0eec068..588e967 100644
          egl_fb_blit(&vc->gfx.win_fb, &vc->gfx.guest_fb, !vc->gfx.y0_top);
      }
  
-+    /* RKQEMU: read the guest_fb texture in THIS context and compare with the
-+     * virgl ctx-0 view logged by resdbg, to catch cross-context invisibility. */
-+    {
++    /* Diagnostic readback synchronizes the GPU; keep it off during playback. */
++    if (getenv("RKQEMU_SCANOUT_READBACK_DEBUG")) {
 +        static unsigned blit_dbg;
 +
-+        if ((blit_dbg++ % 600) == 0 && vc->gfx.guest_fb.texture) {
++        if ((blit_dbg++ % 600) == 0 && vc->gfx.guest_fb.texture &&
++            fbw >= 64 && fbh > 0) {
 +            unsigned char strip[64 * 4];
 +            unsigned mean = 0;
 +            int i;
@@ -945,3 +959,45 @@ index 0eec068..588e967 100644
      if (vc->gfx.guest_fb.dmabuf && !vc->gfx.draw_submitted) {
          vc->gfx.draw_submitted = true;
          gtk_egl_set_scanout_mode(vc, true);
+diff --git a/ui/input.c b/ui/input.c
+index b82622c..5a281fa 100644
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -114,12 +114,19 @@ static QemuInputHandlerState*
+ qemu_input_find_handler(uint32_t mask, const QemuConsole *con)
+ {
+     QemuInputHandlerState *s;
++    QemuInputHandlerState *fallback = NULL;
+ 
+     QTAILQ_FOREACH(s, &handlers, node) {
+         if (s->con == NULL || s->con != con) {
+             continue;
+         }
+         if (mask & s->handler->mask) {
++            if (s->handler->fallback) {
++                if (!fallback) {
++                    fallback = s;
++                }
++                continue;
++            }
+             return s;
+         }
+     }
+@@ -129,10 +136,16 @@ qemu_input_find_handler(uint32_t mask, const QemuConsole *con)
+             continue;
+         }
+         if (mask & s->handler->mask) {
++            if (s->handler->fallback) {
++                if (!fallback) {
++                    fallback = s;
++                }
++                continue;
++            }
+             return s;
+         }
+     }
+-    return NULL;
++    return fallback;
+ }
+ 
+ void qemu_input_handler_set_leds_mask(QemuInputHandlerState *s, uint32_t leds_mask)

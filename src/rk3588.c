@@ -171,6 +171,7 @@ static bool rk3588_bl33_explicit;
  * vgpu=on; the guest DTB carries one virtio,mmio node per transport next to the
  * real gpu@fb000000 node (see scripts/mk-all-dtb.py). */
 static bool rk3588_vgpu;
+static bool rk3588_usb_keyboard = true;
 /* Raw Mask-ROM-style SRAM payload, not a USB Mask ROM implementation. */
 static bool rk3588_sram_boot;
 /* QEMU-only xHCI adapter for packaged EL3/EL2 boot tests. */
@@ -738,7 +739,10 @@ void rk3588_pmu_cpu_wake(int cpu_index)
         return;    /* already on */
     }
     rk3588_cpu_woken[cpu_index] = true;
-    cs = CPU(qemu_get_cpu(cpu_index));
+    cs = qemu_get_cpu(cpu_index);
+    if (!cs) {
+        return;    /* DTB lists more CPUs than -smp instantiated */
+    }
     async_run_on_cpu(cs, rk3588_pmu_cpu_wake_async, RUN_ON_CPU_NULL);
 }
 
@@ -1138,13 +1142,16 @@ static void rk3588_create_usb(DeviceState *gic)
         sysbus_mmio_map(sbd, 0, ohcis[i].base);
         sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, ohcis[i].spi));
 
-        if (ohcis[i].kbd) {
-            DeviceState *kbd = qdev_new("usb-kbd");
-            if (rk3588_sram_boot) {
-                DeviceState *hub = qdev_new("usb-hub");
+        if (ohcis[i].kbd && rk3588_sram_boot) {
+            DeviceState *hub = qdev_new("usb-hub");
 
-                qdev_realize_and_unref(hub, qdev_get_child_bus(dev, "menu-usb.0"),
-                                       &error_fatal);
+            qdev_realize_and_unref(hub, qdev_get_child_bus(dev, "menu-usb.0"),
+                                   &error_fatal);
+        }
+        if (ohcis[i].kbd && rk3588_usb_keyboard) {
+            DeviceState *kbd = qdev_new("usb-kbd");
+
+            if (rk3588_sram_boot) {
                 qdev_prop_set_string(kbd, "port", "1.1");
             }
             /* qdev_realize takes the bus itself; set_parent_bus+realize(NULL)
@@ -1748,6 +1755,16 @@ static void rk3588_set_bl33_base(Object *obj, Visitor *v, const char *name,
     }
 }
 
+static bool rk3588_get_usb_keyboard(Object *obj, Error **errp)
+{
+    return rk3588_usb_keyboard;
+}
+
+static void rk3588_set_usb_keyboard(Object *obj, bool value, Error **errp)
+{
+    rk3588_usb_keyboard = value;
+}
+
 static void rk3588_get_vgpu(Object *obj, Visitor *v, const char *name,
                             void *opaque, Error **errp)
 {
@@ -1949,6 +1966,10 @@ static void rk3588_machine_class_init(ObjectClass *oc, const void *data)
                                           "Create four virtio-mmio transports "
                                           "at 0xfb200000 (SPI 92) for -device "
                                           "virtio-gpu[-gl]-device and friends");
+    object_class_property_add_bool(oc, "usb-keyboard", rk3588_get_usb_keyboard,
+                                   rk3588_set_usb_keyboard);
+    object_class_property_set_description(oc, "usb-keyboard",
+                                          "Attach built-in USB keyboard (default on)");
     object_class_property_add(oc, "pcie-link", "boolean",
                               rk3588_get_pcie_link, rk3588_set_pcie_link,
                               NULL, NULL);
