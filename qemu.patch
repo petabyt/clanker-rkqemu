@@ -1,8 +1,8 @@
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 4445f16..3c86624 100644
+index 4445f16..149970c 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
-@@ -155,6 +155,19 @@ config REALVIEW
+@@ -155,6 +155,20 @@ config REALVIEW
      select DS1338 # I2C RTC+NVRAM
      select USB_OHCI_SYSBUS
  
@@ -13,6 +13,7 @@ index 4445f16..3c86624 100644
 +    select DEVICE_TREE
 +    select ARM_GIC
 +    select UNIMP
++    select USB_EHCI_SYSBUS
 +    select PL330
 +    select PCI_EXPRESS_DESIGNWARE
 +    select ARM_SMMUV3

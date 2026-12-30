@@ -1,5 +1,5 @@
 /*
- * DesignWare APB UART (DW_apb-uart), as used for RK3588 UART0-UART5.
+ * DesignWare APB UART (DW_apb-uart), as used for RK3588 UART0-UART9.
  *
  * Register set covers what rk/src/pl011.c (the firmware's DW UART
  * driver) touches: RBR/THR/DLL at 0x00, IER/DLM at 0x04, IIR/FCR at

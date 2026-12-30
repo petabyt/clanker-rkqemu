@@ -549,44 +549,6 @@ static void rk_stub_atf_reset_write(hwaddr off, uint64_t value)
 }
 
 /*
- * EHCI (usb@fc800000 / usb@fc880000, linux ehci-platform + generic-ehci).
- * Storage alone makes probe fail: usb_add_hcd -> ehci_init() first runs
- * ehci_halt(), which writes USBCMD without RUN and then spins on
- * USBSTS.STS_HALT until it *reads 1* (2 ms budget), and ehci_reset()
- * handshakes USBCMD.HCRESET until it self-clears (250 ms).  Later
- * ehci_run() writes RUN and waits for STS_HALT to read 0.  Model those
- * exact semantics with per-instance state (read_hook2 sees the window):
- *   +0x00 hc_capbase  EHCI 1.0 (0x0100) with CAPLENGTH 0x10 (standard
- *          operational-at-+0x10 layout)
- *   +0x04 hc_params1   N_PORTS = 1  (0 is rejected by usbcore itself:
- *          "hub doesn't have any ports!" -ENODEV, so the row's "0 ports"
- *          becomes one permanently empty port - nothing is connected,
- *          PORTSC stays 0 and the root hub sits idle)
- *   +0x10 USBCMD       HCRESET (bit1) reads back cleared (self-clearing)
- *   +0x14 USBSTS       HCHalted (bit12) == !USBCMD.RUN: halted before the
- *          run bit, operational after it - both handshakes pass and no
- *          status/interrupt bits ever appear.
- * Root-hub enumeration for EHCI is software-side (rh_call_control), so no
- * host-side IRQ wiring is needed and the DT SPI (0xd7/0xda) stays quiet.
- */
-static uint64_t rk_stub_ehci_read2(RkStub *s, uint32_t stored, hwaddr off)
-{
-    uint32_t cmd = s->regs[0x10 / 4];
-
-    switch (off) {
-    case 0x00:
-        return 0x01000010;      /* hc_capbase: EHCI 1.0, CAPLENGTH 0x10 */
-    case 0x04:
-        return 0x00000001;      /* hc_params1: N_PORTS = 1 */
-    case 0x10:
-        return cmd & ~0x2u;     /* USBCMD: HCRESET self-clears */
-    case 0x14:
-        return (cmd & 1) ? 0u : (1u << 12);   /* USBSTS: HCHalted == !RUN */
-    }
-    return stored;
-}
-
-/*
  * dwc3 windows (usb@fc000000 "otg" and usb@fcd00000 "host"): one 4 MB
  * window, two register files (core.h: xHCI at [0, DWC3_XHCI_REGS_END),
  * "Globals" from DWC3_GLOBALS_REGS_START 0xc100 - dwc3_readl() subtracts
@@ -1950,15 +1912,12 @@ static const RkStubBlock rk_stub_blocks[] = {
       .wide_access = true,
       .read_hook2 = rk_stub_dwc3_read2,
       .reset_vals = rk_dwc3_reset_vals, .n_reset_vals = 9 },
-    { .name = "ehci0", .base = 0xfc800000, .size = 0x40000,
-      .read_hook2 = rk_stub_ehci_read2 },
+    /* Both EHCI blocks now use real QEMU sysbus models in rk3588_create_usb. */
     /* ohci0 (0xfc840000) stub REMOVED: the tiny-core-linux input work
      * instantiates QEMU's real sysbus OHCI there (stubs map after
      * devices and shadow them — P11 lesson).  Consumers that merely
      * read the window now see real OHCI registers instead of storage,
      * so no invalid-access regressions. */
-    { .name = "ehci1", .base = 0xfc880000, .size = 0x40000,
-      .read_hook2 = rk_stub_ehci_read2 },
     /* ohci1 (0xfc8c0000) stub REMOVED for the same reason: rk3588-
        create_usb() now instantiates a second sysbus OHCI there (empty
        root hub, SPI 219 = the DT interrupt of usb@fc8c0000). */

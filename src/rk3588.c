@@ -27,6 +27,7 @@
 #include "hw/core/loader.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
+#include "hw/misc/unimp.h"
 #include "hw/intc/arm_gic_common.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "hw/intc/arm_gicv3_its_common.h"
@@ -914,8 +915,7 @@ static void rk3588_connect_gic(MachineState *ms, DeviceState *gic)
 }
 
 /*
- * UART0 and UART2 at their rk3588-base.dtsi bases, wired to their real
- * GIC SPIs (uart0=331, uart2=333).  The DW model's level IRQ only
+ * UART0–9 at their hardware bases and GIC SPIs. The DW model's level IRQ only
  * reaches the CPU once the guest's GIC config enables the SPI, so the
  * polled-mode firmware guests (rk, U-Boot) are unaffected.  Linux's
  * 8250_dw refuses to probe without a DT interrupt, so the wiring is
@@ -929,7 +929,15 @@ static void rk3588_create_uarts(DeviceState *gic)
         int spi;
     } uarts[] = {
         { RK3588_UART0_BASE, 1, 331 },
+        { 0xfeb40000, 2, 332 },
         { RK3588_UART2_BASE, 0, 333 }, /* firmware console (plat_get_uart_base) */
+        { 0xfeb60000, 3, 334 },
+        { 0xfeb70000, 4, 335 },
+        { 0xfeb80000, 5, 336 },
+        { 0xfeb90000, 6, 337 },
+        { 0xfeba0000, 7, 338 },
+        { 0xfebb0000, 8, 339 },
+        { 0xfebc0000, 9, 340 },
     };
     int i;
 
@@ -945,6 +953,16 @@ static void rk3588_create_uarts(DeviceState *gic)
         sysbus_mmio_map(sbd, 0, uarts[i].base);
         sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, uarts[i].spi));
     }
+}
+
+/* External debug and CoreSight PMU are not emulated. Read-only zero
+ * placeholders let the vendor driver probe its component ID registers. */
+static void rk3588_create_core_debug(void)
+{
+    create_unimplemented_device("cpu-debug-little", 0xfd104000, 0x4000);
+    create_unimplemented_device("cspmu-little", 0xfd10c000, 0x4000);
+    create_unimplemented_device("cpu-debug-big", 0xfd124000, 0x4000);
+    create_unimplemented_device("cspmu-big", 0xfd12c000, 0x4000);
 }
 
 /*
@@ -1115,6 +1133,14 @@ static void rk3588_create_sram_xhci(DeviceState *gic)
 static void rk3588_create_usb(DeviceState *gic)
 {
     static const struct {
+        const char *id;
+        hwaddr base;
+        int spi;
+    } ehcis[] = {
+        { "ehci0", 0xfc800000, 215 },
+        { "ehci1", 0xfc880000, 218 },
+    };
+    static const struct {
         uint64_t base;
         int spi;
         bool kbd;
@@ -1129,6 +1155,17 @@ static void rk3588_create_usb(DeviceState *gic)
 
     if (rk3588_sram_boot || rk3588_payload_xhci) {
         rk3588_create_sram_xhci(gic);
+    }
+
+    /* High-speed storage on stock DTs. OHCI retains its own keyboard bus. */
+    for (int i = 0; i < ARRAY_SIZE(ehcis); i++) {
+        DeviceState *dev = qdev_new("platform-ehci-usb");
+        SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+        dev->id = g_strdup(ehcis[i].id);
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        sysbus_mmio_map(sbd, 0, ehcis[i].base);
+        sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, ehcis[i].spi));
     }
 
     for (int i = 0; i < ARRAY_SIZE(ohcis); i++) {
@@ -1183,7 +1220,7 @@ static void rk3588_create_display_devices(DeviceState *gic)
      * probes complete instead of hanging on storage stubs.
      *
      * Multi-window nodes: fdab9000 (NPU0, 2x0x100), fdc38700 (rkvdec0,
-     * 2x0x40), fdc40700 (rkvdec1, 2x0x40), fdd97e00 (vop, 2x0x100).
+     * 2x0x40), fdc48700 (rkvdec1, 2x0x40), fdd97e00 (vop, 2x0x100).
      * Single-window: fdaca000/fdada000 (NPU1/2), fdb50800..fdbac800
      * (video-codec unit 0x40 spans).  av1-iommu (fdca0000) is verisilicon
      * compat, not rk_iommu; left as storage for graceful probe fail.
@@ -1195,15 +1232,23 @@ static void rk3588_create_display_devices(DeviceState *gic)
         { 0xfdb50800, 0x40 },  { 0xfdba0800, 0x40 },
         { 0xfdba4800, 0x40 },  { 0xfdba8800, 0x40 },
         { 0xfdbac800, 0x40 },
+        { 0xfdbb0800, 0x100 }, /* IEP */
+        { 0xfdbdf000, 0x40 },  { 0xfdbdf040, 0x40 }, /* VENC0 */
+        { 0xfdbef000, 0x40 },  { 0xfdbef040, 0x40 }, /* VENC1 */
         { 0xfdc38700, 0x40 },  { 0xfdc38740, 0x40 },
-        { 0xfdc40700, 0x40 },  { 0xfdc40740, 0x40 },
+        { 0xfdc40700, 0x40 },  { 0xfdc40740, 0x40 }, /* legacy placement */
+        { 0xfdc48700, 0x40 },  { 0xfdc48740, 0x40 },
+        { 0xfdcb7f00, 0x100 }, /* ISP */
+        { 0xfdce0800, 0x100 }, { 0xfdce0900, 0x100 }, /* CIF */
         { 0xfdd97e00, 0x100 }, { 0xfdd97f00, 0x100 },
     };
     for (unsigned n = 0; n < ARRAY_SIZE(iommus); n++) {
         RkIommuState *iommu = rk3588_create_iommu_window(iommus[n].base,
                                                         iommus[n].size);
         if (rk3588_vdec0_power && iommus[n].base == 0xfdc38700) {
-            rk3588_create_vdec0(gic, iommu);
+            rk3588_create_vdec(gic, iommu, 0xfdc38100, 95);
+        } else if (rk3588_vdec0_power && iommus[n].base == 0xfdc48700) {
+            rk3588_create_vdec(gic, iommu, 0xfdc48100, 97);
         }
     }
 
@@ -1293,6 +1338,14 @@ static void rk3588_create_timer(DeviceState *gic)
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, 289));
 }
 
+static qemu_irq rk3588_i2s0_tx_busy;
+
+static void rk3588_reset(MachineState *ms, ResetType type)
+{
+    qemu_devices_reset(type);
+    qemu_irq_raise(rk3588_i2s0_tx_busy);
+}
+
 /*
  * The three PrimeCell PL330 DMACs of the stock rk3588s DTB
  * (dma-controller@fea10000/fea30000/fed10000, compat "arm,pl330",
@@ -1329,6 +1382,14 @@ static void rk3588_create_dmacs(DeviceState *gic)
         sysbus_mmio_map(sbd, 0, dmacs[i].base);
         sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, dmacs[i].irq0));
         sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(gic, dmacs[i].irq1));
+
+        if (dmacs[i].base == 0xfed10000) {
+            /*
+             * I2S0 TX (request 2) has no FIFO behind its register stub.
+             * Hold it busy after PL330 reset so cyclic PCM DMA waits.
+             */
+            rk3588_i2s0_tx_busy = qdev_get_gpio_in(dev, 2);
+        }
     }
 }
 
@@ -1343,6 +1404,7 @@ static void rk3588_create_sdmmc(DeviceState *gic)
     DriveInfo *di = drive_get(IF_SD, 0, 0);
     BlockBackend *blk = di ? blk_by_legacy_dinfo(di) : NULL;
 
+    qdev_prop_set_bit(dev, "gpio-card-detect", true);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, RK3588_SDMMC_BASE);
     /* DT: mmc@fe2c0000 interrupts = <0 203 4 0> (SPI 203, LEVEL_HIGH).
@@ -1360,6 +1422,13 @@ static void rk3588_create_sdmmc(DeviceState *gic)
         qdev_realize_and_unref(card, qdev_get_child_bus(dev, "sd-bus"),
                                &error_fatal);
     }
+
+    /* Second DW controller: SDIO host. No soldered Wi-Fi device modeled. */
+    dev = qdev_new(TYPE_RK3588_DWMSHC);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, 0xfe2d0000);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, 204));
 }
 
 static void rk3588_create_sfc(void)
@@ -1619,11 +1688,16 @@ static void rk3588_init(MachineState *ms)
     gic = rk3588_create_gic(ms);
     rk3588_connect_gic(ms, gic);
     rk3588_create_uarts(gic);
+    rk3588_create_core_debug();
     rk3588_create_i2cs(gic);
     rk3588_create_spis(gic);
     rk3588_create_input(gic);
     rk3588_create_usb(gic);
     rk3588_create_display_devices(gic);
+    /* Probe-only RKVENC windows: the vendor driver reads the ID at +0.
+     * Return zero and ignore writes; no encoding, DMA, or IRQs. */
+    create_unimplemented_device("rkvenc0", 0xfdbd0000, 0x6000);
+    create_unimplemented_device("rkvenc1", 0xfdbe0000, 0x6000);
     rk3588_create_timer(gic);
     sysbus_create_simple("rk3588-wdt", 0xfeaf0000, NULL);
     rk3588_create_dmacs(gic);
@@ -1722,6 +1796,7 @@ static void rk3588_machine_init(MachineClass *mc)
 {
     mc->desc = "Rockchip RK3588";
     mc->init = rk3588_init;
+    mc->reset = rk3588_reset;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a76");
     mc->min_cpus = 1;
     mc->default_cpus = RK3588_NR_CPUS;

@@ -1079,14 +1079,15 @@ static void rk_vdec_register(void)
 }
 type_init(rk_vdec_register)
 
-void rk3588_create_vdec0(DeviceState *gic, RkIommuState *iommu)
+void rk3588_create_vdec(DeviceState *gic, RkIommuState *iommu,
+                       hwaddr base, unsigned spi)
 {
     DeviceState *dev = qdev_new(TYPE_RK3588_VDEC);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
     RK3588_VDEC(dev)->iommu = iommu;
     sysbus_realize_and_unref(sbd, &error_fatal);
-    memory_region_add_subregion_overlap(get_system_memory(), 0xfdc38100,
+    memory_region_add_subregion_overlap(get_system_memory(), base,
                                         sysbus_mmio_get_region(sbd, 0), 1);
-    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, 95));
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, spi));
 }

@@ -3,6 +3,7 @@
 
 #include "rk3588-iommu.h"
 
-void rk3588_create_vdec0(DeviceState *gic, RkIommuState *iommu);
+void rk3588_create_vdec(DeviceState *gic, RkIommuState *iommu,
+                       hwaddr base, unsigned spi);
 
 #endif

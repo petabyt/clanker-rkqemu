@@ -17,6 +17,7 @@
 #include "qemu/module.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/sd/sd.h"
 #include "system/memory.h"
 #include "system/dma.h"
@@ -112,6 +113,7 @@ typedef struct RK3588DwMshcState {
     bool data_write;        /* PIO direction: host -> card */
     bool autostop;          /* SEND_AUTO_STOP set on the data command */
     bool stop_cmd;          /* multi-block: issue CMD12 at end of data */
+    bool gpio_card_detect;  /* only the external SD slot drives GPIO0 PA4 */
 } RK3588DwMshcState;
 
 OBJECT_DECLARE_SIMPLE_TYPE(RK3588DwMshcState, RK3588_DWMSHC)
@@ -144,7 +146,9 @@ static void dwmshc_reset(DeviceState *dev)
      * The card was attached before reset; sd.c only signals insertion on
      * media-change events, so take the state from the bus here.
      */
-    rk3588_sd_card_inserted = sdbus_get_inserted(&s->sdbus);
+    if (s->gpio_card_detect) {
+        rk3588_sd_card_inserted = sdbus_get_inserted(&s->sdbus);
+    }
     dwmshc_update_irq(s);
 }
 
@@ -373,7 +377,7 @@ static uint64_t rk3588_dwmshc_read(void *opaque, hwaddr off, unsigned size)
 
     switch (off) {
     case CDETECT:           /* bit n = 1 means no card (active low) */
-        val = rk3588_sd_card_inserted ? 0 : 1;
+        val = sdbus_get_inserted(&s->sdbus) ? 0 : 1;
         break;
     case WRTPRT:
         val = 0;
@@ -487,7 +491,11 @@ static const MemoryRegionOps rk3588_dwmshc_ops = {
 
 static void rk3588_dwmshc_insert(DeviceState *dev, bool inserted)
 {
-    rk3588_sd_card_inserted = inserted;
+    RK3588DwMshcState *s = RK3588_DWMSHC(dev);
+
+    if (s->gpio_card_detect) {
+        rk3588_sd_card_inserted = inserted;
+    }
 }
 
 static void rk3588_dwmshc_bus_class_init(ObjectClass *klass, const void *data)
@@ -509,11 +517,17 @@ static void rk3588_dwmshc_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
 }
 
+static const Property rk3588_dwmshc_properties[] = {
+    DEFINE_PROP_BOOL("gpio-card-detect", RK3588DwMshcState,
+                     gpio_card_detect, false),
+};
+
 static void rk3588_dwmshc_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, dwmshc_reset);
+    device_class_set_props(dc, rk3588_dwmshc_properties);
 }
 
 static const TypeInfo rk3588_dwmshc_types[] = {
