@@ -81,8 +81,16 @@ with tempfile.TemporaryDirectory(prefix='rk-vdec-dma-', dir='/tmp/opencode') as 
             return int(qtest(f'readl {addr:#x}'), 16)
 
         qmp('qmp_capabilities')
+        mmu, vdec = 0xfdc38700, 0xfdc38100
         devices = qmp('qom-list', {'path': '/machine/unattached'})
-        dev = next(d['name'] for d in devices if d['type'] == 'child<rk3588-vdec-experimental>')
+        dev = next(
+            d['name'] for d in devices
+            if d['type'] == 'child<rk3588-vdec-experimental>'
+            and qmp('qom-get', {
+                'path': f"/machine/unattached/{d['name']}/rk3588.vdec0[0]",
+                'property': 'addr',
+            }) == vdec
+        )
         qtest(f'irq_intercept_out /machine/unattached/{dev} sysbus-irq')
         # IOVA 0x40000ff8 crosses two non-contiguous physical pages.
         root, table, page1, page2 = 0x01000000, 0x01001000, 0x02000000, 0x02100000
@@ -94,7 +102,6 @@ with tempfile.TemporaryDirectory(prefix='rk-vdec-dma-', dir='/tmp/opencode') as 
         write(page1 + 0xffc, 0x08070605)
         write(page2, 0x0c0b0a09)
         write(page2 + 4, 0x100f0e0d)
-        mmu, vdec = 0xfdc38700, 0xfdc38100
         write(mmu, root)
         write(mmu + 8, 0)  # enable paging
         write(vdec + 0x200, iova)
