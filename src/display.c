@@ -45,7 +45,7 @@
 #include "ui/surface.h"
 #include "system/physmem.h"
 #include "qapi/error.h"
-#include "rk3588-display.h"
+#include "display.h"
 #include "system/address-spaces.h"
 
 #define VOP2_BASE                   0xfdd90000ull

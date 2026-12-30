@@ -42,20 +42,20 @@
 #include "target/arm/internals.h"
 #include "dw-apb-uart.h"
 #include "rk3588-spi.h"
-#include "rk3588-sfc.h"
+#include "sfc.h"
 #include "hw/ssi/ssi.h"
-#include "rk3588-dwmshc.h"
-#include "rk3588-timer.h"
-#include "rk3588-stubs.h"
+#include "dw-mshc.h"
+#include "timer.h"
+#include "rk35xx-stubs.h"
 #include "rk3588-ddr.h"
-#include "rk3588-display.h"
-#include "rk3588-hdmi.h"
+#include "display.h"
+#include "hdmi.h"
 #include "rk3588-edp.h"
-#include "rk3588-vop2.h"
-#include "rk3588-iommu.h"
+#include "vop2.h"
+#include "iommu.h"
 #include "rk3588-vdec.h"
-#include "rk3588-sdhci.h"
-#include "rk3588-i2c.h"
+#include "sdhci.h"
+#include "i2c.h"
 #include "rk3588-i2chid.h"
 #include "hw/sd/sd.h"
 #include "system/blockdev.h"
@@ -187,7 +187,7 @@ static size_t rk3588_sram_image_size;
  * init and must keep its exact prior behaviour.  The Linux audit runs pass
  * -M rk3588,pcie-link=off to model the empty slot the VM really has, which
  * makes dw_pcie_wait_for_link() see Detect.Quiet -> "Device not found" ->
- * -ENODEV instead of an invented Gen.0 x0 link.  Read by rk3588-stubs.c. */
+ * -ENODEV instead of an invented Gen.0 x0 link.  Read by rk35xx-stubs.c. */
 bool rk3588_pcie_link_up = true;
 static bool rk3588_pcie_its;
 static bool rk3588_pcie_experimental;
@@ -1216,7 +1216,7 @@ static void rk3588_create_display_devices(DeviceState *gic)
 
     /*
      * Rockchip IOMMU windows (compat "rockchip,rk3568-iommu", B2 perf.md).
-     * Behavioral model (rk3588-iommu.c) so FORCE_RESET / paging-enable
+     * Behavioral model (iommu.c) so FORCE_RESET / paging-enable
      * probes complete instead of hanging on storage stubs.
      *
      * Multi-window nodes: fdab9000 (NPU0, 2x0x100), fdc38700 (rkvdec0,
@@ -1284,14 +1284,14 @@ static void rk3588_create_display_devices(DeviceState *gic)
 /*
  * rk3288-style timer (timer@feae0000, DTB compat "rockchip,rk3588-timer",
  * "rockchip,rk3288-timer"): the stock OPi5 DTB boots it as the kernel's
- * fallback clocksource/sched_clock (see src/rk3588-timer.c).  IRQ on its
+ * fallback clocksource/sched_clock (see src/timer.c).  IRQ on its
  * real GIC SPI 289 (0x121).
  */
 /*
  * Optional virtio devices (GIC SPIs 476-479): four virtio-mmio
  * transports, 0x1000 apart, at 0xfb200000 - just past the 2 MB Mali
  * window (0xfb000000..0xfb200000), which is deliberately left alone so
- * the plain 'gpu' storage stub in rk3588-stubs.c keeps answering panthor
+ * the plain 'gpu' storage stub in rk35xx-stubs.c keeps answering panthor
  * honestly: GPU_ID (offset 0x0) reads 0 -> panthor_hw_gpu_id_init()
  * fails with -ENXIO before it touches firmware, and the guest DTB gets to
  * keep its real rockchip,rk3588-mali node.  Attach devices with -device,

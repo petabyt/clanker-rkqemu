@@ -68,7 +68,7 @@
 #include "system/block-backend.h"
 #include "system/address-spaces.h"
 
-#include "rk3588-sdhci.h"
+#include "sdhci.h"
 
 #define RK3588_EMMC_BASE    0xFE2E0000ULL
 #define RK3588_EMMC_SIZE    0x10000

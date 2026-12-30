@@ -24,8 +24,8 @@
 #include "target/arm/cpu-qom.h"
 #include "target/arm/gtimer.h"
 #include "dw-apb-uart.h"
-#include "rk3588-timer.h"
-#include "rk3588-dwmshc.h"
+#include "timer.h"
+#include "dw-mshc.h"
 #include "hw/sd/sd.h"
 
 #define RK3528_SPIS 256

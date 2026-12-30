@@ -1,7 +1,7 @@
 /* Host unit test for RK3588 v2 descriptor decoding and permission checks. */
 #include <assert.h>
 #include <stdio.h>
-#include "../src/rk3588-iommu-walk.h"
+#include "../src/iommu-walk.h"
 
 struct table {
     uint64_t dte_addr, pte_addr;

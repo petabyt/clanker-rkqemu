@@ -22,7 +22,7 @@
 #include "system/memory.h"
 #include "system/dma.h"
 #include "qom/object.h"
-#include "rk3588-dwmshc.h"
+#include "dw-mshc.h"
 
 bool rk3588_sd_card_inserted;
 

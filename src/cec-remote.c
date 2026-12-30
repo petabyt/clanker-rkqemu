@@ -9,7 +9,7 @@
 #include "qemu/timer.h"
 #include "standard-headers/linux/input-event-codes.h"
 #include "ui/input.h"
-#include "rk3588-hdmi.h"
+#include "hdmi.h"
 
 #define TYPE_CEC_REMOTE "cec-remote"
 OBJECT_DECLARE_SIMPLE_TYPE(CecRemoteState, CEC_REMOTE)

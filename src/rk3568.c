@@ -28,9 +28,9 @@
 #include "target/arm/cpu-qom.h"
 #include "target/arm/gtimer.h"
 #include "dw-apb-uart.h"
-#include "rk3588-i2c.h"
-#include "rk3588-timer.h"
-#include "rk3588-dwmshc.h"
+#include "i2c.h"
+#include "timer.h"
+#include "dw-mshc.h"
 
 #define RK3568_SPI_COUNT 480
 static uint32_t *rk3568_ddrgrf_regs;

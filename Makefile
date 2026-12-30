@@ -27,6 +27,7 @@ QEMU_MESON   := $(QEMU_DIR)/hw/arm/meson.build
 QEMU_SYMLINK := $(QEMU_DIR)/hw/arm/rk3588
 APPIMAGE      := rk3588-qemu-x86_64.AppImage
 APPDIR        := $(BUILD_DIR)/AppDir
+RKQEMU_VIRGL_LIBRARY ?= kodi/out/grayjay-virglrenderer-uv2/libvirglrenderer.so.1.9.0
 APPIMG_DESKTOP := packaging/rk3588-qemu.desktop
 APPIMG_ICON   := packaging/rk3588-qemu.png
 
@@ -52,44 +53,15 @@ run-opi5-raw: qemu
 test-boot-devices: qemu
 	python3 scripts/test-rk-boot-devices.py --qemu $(QEMU_BIN)
 
-$(BUILD_DIR)/dwc3-test-guest.elf: scripts/dwc3-test-guest.c futo-bootloader/rk/usb-poc/entry.S futo-bootloader/rk/usb-poc/sram.ld
-	@mkdir -p $(BUILD_DIR)
-	aarch64-linux-gnu-gcc -Os -ffreestanding -fno-stack-protector -nostdlib \
-		-Wl,--build-id=none,-T,futo-bootloader/rk/usb-poc/sram.ld \
-		futo-bootloader/rk/usb-poc/entry.S scripts/dwc3-test-guest.c -o $@
-
-$(BUILD_DIR)/dwc3-test-guest.bin: $(BUILD_DIR)/dwc3-test-guest.elf
-	aarch64-linux-gnu-objcopy -O binary $< $@
-
-$(BUILD_DIR)/dwc3-maskrom-harness.elf: scripts/dwc3-maskrom-harness.c futo-bootloader/rk/usb-poc/entry.S futo-bootloader/rk/usb-poc/sram.ld
-	@mkdir -p $(BUILD_DIR)
-	aarch64-linux-gnu-gcc -Os -ffreestanding -fno-stack-protector -nostdlib \
-		-Wl,--build-id=none,-T,futo-bootloader/rk/usb-poc/sram.ld \
-		futo-bootloader/rk/usb-poc/entry.S scripts/dwc3-maskrom-harness.c -o $@
-
-$(BUILD_DIR)/dwc3-maskrom-harness.bin: $(BUILD_DIR)/dwc3-maskrom-harness.elf
-	aarch64-linux-gnu-objcopy -O binary $< $@
-
-test-rk-dwc3: qemu $(BUILD_DIR)/dwc3-test-guest.bin $(BUILD_DIR)/dwc3-maskrom-harness.bin
-	$(MAKE) -C futo-bootloader/rk/usb-poc build/menu.bin
+test-rk-dwc3: qemu
 	python3 scripts/test-rk-dwc3-idle.py $(QEMU_BIN)
+	python3 scripts/test-rk-dwc3-idle.py $(QEMU_BIN) rk3539
 	python3 scripts/test-rk-dwc3-cable.py $(QEMU_BIN)
-	python3 scripts/test-rk-dwc3-control.py $(QEMU_BIN)
-	python3 scripts/test-rk-dwc3-guest.py $(QEMU_BIN) $(BUILD_DIR)/dwc3-test-guest.bin
-	python3 scripts/test-rk-dwc3-maskrom.py $(QEMU_BIN) $(BUILD_DIR)/dwc3-maskrom-harness.bin
+	python3 scripts/test-rk-dwc3-cable.py $(QEMU_BIN) rk3539
 
-.PHONY: test-rk-otg-cdc-poc test-rk-otg-cdc-ddr test-rk-otg-cdc-linux
-test-rk-otg-cdc-poc: qemu
-	$(MAKE) -C futo-bootloader/rk/usb-poc build/otg-cdc-poc.bin
-	python3 scripts/test-rk-dwc3-guest.py $(QEMU_BIN) futo-bootloader/rk/usb-poc/build/otg-cdc-poc.bin --stream
-
-test-rk-otg-cdc-ddr: qemu
-	$(MAKE) -C futo-bootloader/rk/usb-poc build/otg-cdc-ddr.bin
-	python3 scripts/test-rk-dwc3-guest.py $(QEMU_BIN) futo-bootloader/rk/usb-poc/build/otg-cdc-ddr.bin --stream --ddr
-
-test-rk-otg-cdc-linux: qemu
-	$(MAKE) -C futo-bootloader/rk/usb-poc build/otg-cdc-linux.bin
-	python3 scripts/test-rk-dwc3-guest.py $(QEMU_BIN) futo-bootloader/rk/usb-poc/build/otg-cdc-linux.bin --stream --ddr --linux
+.PHONY: test-rk3539-usbip
+test-rk3539-usbip: qemu
+	python3 scripts/test-rk3539-usbip.py
 
 .PHONY: test-rk-menu-otg
 test-rk-menu-otg: qemu
@@ -307,7 +279,7 @@ $(QEMU_BUILD)/config.status: $(QEMU_DIR)/configure $(QEMU_PATCH) \
 	fi
 	@mkdir -p $(QEMU_BUILD)
 	cd $(QEMU_BUILD) && ../../$(QEMU_DIR)/configure \
-		--target-list=$(QEMU_TARGETS) --disable-werror
+		--target-list=$(QEMU_TARGETS) --disable-werror --audio-drv-list=pa
 
 # ninja re-checks sources/build.ninja itself, so this stays correct as ./src
 # and the qemu.patch change (QEMU's Makefile wrapper regenerates build.ninja).
@@ -327,12 +299,26 @@ rk:
 # usr/bin/qemu-system-aarch64 if it already exists (it keeps the old copy —
 # the AppImage would silently ship a stale binary after any src/ change).
 appimage: qemu
+	@test -s "$(RKQEMU_VIRGL_LIBRARY)" || { echo 'Build the patched host virglrenderer with kodi/grayjay/build-virgl-review.sh or set RKQEMU_VIRGL_LIBRARY'; exit 1; }
 	rm -rf $(APPDIR)
+	@# The VDEC model loads these at runtime, so dependency scanning alone
+	@# cannot discover them. Bundle the ABI versions used at QEMU build time.
+	codec_dir=$$(pkg-config --variable=libdir libavcodec); \
+	codec_major=$$(pkg-config --modversion libavcodec | cut -d. -f1); \
+	util_dir=$$(pkg-config --variable=libdir libavutil); \
+	util_major=$$(pkg-config --modversion libavutil | cut -d. -f1); \
+	test -f "$$codec_dir/libavcodec.so.$$codec_major" && \
+	test -f "$$util_dir/libavutil.so.$$util_major" && \
 	APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 linuxdeploy \
 		--appdir $(APPDIR) -e $(QEMU_BIN) \
+		-l "$$codec_dir/libavcodec.so.$$codec_major" \
+		-l "$$util_dir/libavutil.so.$$util_major" \
 		-d $(APPIMG_DESKTOP) -i $(APPIMG_ICON)
 	mkdir -p $(APPDIR)/usr/share/qemu
 	cp -a $(QEMU_DIR)/pc-bios/. $(APPDIR)/usr/share/qemu/
+	install -m 0644 "$(RKQEMU_VIRGL_LIBRARY)" "$(APPDIR)/usr/lib/libvirglrenderer.so.1.patched"
+	mv -fT "$(APPDIR)/usr/lib/libvirglrenderer.so.1.patched" "$(APPDIR)/usr/lib/libvirglrenderer.so.1"
+	install -m 0644 "$$(dirname "$(RKQEMU_VIRGL_LIBRARY)")/virglrenderer-COPYING" "$(APPDIR)/usr/share/qemu/virglrenderer-COPYING"
 	APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 appimagetool \
 		$(APPDIR) $(APPIMAGE)
 

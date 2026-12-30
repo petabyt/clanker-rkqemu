@@ -28,15 +28,15 @@
 #include "target/arm/cpu-qom.h"
 #include "target/arm/gtimer.h"
 #include "dw-apb-uart.h"
-#include "rk3588-sdhci.h"
-#include "rk3588-sfc.h"
-#include "rk3588-timer.h"
-#include "rk3588-i2c.h"
-#include "rk3588-dwmshc.h"
-#include "rk3588-iommu.h"
-#include "rk3588-hdmi.h"
-#include "rk3588-display.h"
-#include "rk3588-stubs.h"
+#include "sdhci.h"
+#include "sfc.h"
+#include "timer.h"
+#include "i2c.h"
+#include "dw-mshc.h"
+#include "iommu.h"
+#include "hdmi.h"
+#include "display.h"
+#include "rk35xx-stubs.h"
 
 #define RK3539_SRAM_BASE    0xfafd0000ULL
 #define RK3539_DDR_ENTRY    0xfafd1000ULL
@@ -61,25 +61,8 @@
 #define RK3539_DDR_CTL      0xfd730000ULL
 #define RK3539_OTP          0xfd9e0000ULL
 
-/* An external xHCI peer for qtests, not a model of an RK3539 host port. */
-static bool rk3539_dwc3_test_host;
 /* Opt-in USB/IP export of the shared OTG gadget (localhost by default). */
 static bool rk3539_usbip_server;
-
-static void rk3539_get_dwc3_test_host(Object *obj, Visitor *v,
-                                      const char *name, void *opaque,
-                                      Error **errp)
-{
-    bool value = rk3539_dwc3_test_host;
-    visit_type_bool(v, name, &value, errp);
-}
-
-static void rk3539_set_dwc3_test_host(Object *obj, Visitor *v,
-                                      const char *name, void *opaque,
-                                      Error **errp)
-{
-    visit_type_bool(v, name, &rk3539_dwc3_test_host, errp);
-}
 
 static void rk3539_get_usbip_server(Object *obj, Visitor *v,
                                     const char *name, void *opaque,
@@ -588,19 +571,6 @@ static void rk3539_init(MachineState *ms)
      * DT assigns SPI 201 and permits high-speed operation only. */
     rk_dwc3_create_otg(sysmem, 0xfc000000, 0x100000,
                        qdev_get_gpio_in(gic, 201));
-    if (rk3539_dwc3_test_host) {
-        DeviceState *peer = qdev_new("sysbus-xhci");
-
-        peer->id = g_strdup("rk3539-test-usb");
-        qdev_prop_set_uint32(peer, "p2", 1);
-        qdev_prop_set_uint32(peer, "p3", 0);
-        qdev_prop_set_uint32(peer, "intrs", 1);
-        qdev_prop_set_uint32(peer, "slots", 32);
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(peer), &error_fatal);
-        /* Test harness peer, not a guest SoC device.  Keep it outside the
-         * stick's 32-bit MMIO and the GPU window at 0xfb000000. */
-        sysbus_mmio_map(SYS_BUS_DEVICE(peer), 0, 0x200000000ULL);
-    }
     if (rk3539_usbip_server) {
         DeviceState *usbip = qdev_new("rk-usbip-bridge");
 
@@ -683,11 +653,6 @@ static void rk3539_machine_init(MachineClass *mc)
     mc->no_floppy = true;
     mc->no_cdrom = true;
     mc->no_parallel = true;
-    object_class_property_add(oc, "dwc3-test-host", "bool",
-                              rk3539_get_dwc3_test_host,
-                              rk3539_set_dwc3_test_host, NULL, NULL);
-    object_class_property_set_description(oc, "dwc3-test-host",
-        "Create a synthetic xHCI peer for DWC3 gadget testing");
     object_class_property_add(oc, "usbip-server", "bool",
                               rk3539_get_usbip_server,
                               rk3539_set_usbip_server, NULL, NULL);

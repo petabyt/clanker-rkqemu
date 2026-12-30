@@ -26,11 +26,10 @@ The RK3539 machine maps the shared RK3588 experimental DWC3 gadget model at
 `0xfc000000`, with SPI 201 from the stick DT. Its register, event-ring DMA,
 endpoint-command and IRQ behavior passes
 `python3 scripts/test-rk-dwc3-idle.py build/qemu/qemu-system-aarch64 rk3539`.
-`python3 scripts/test-rk-dwc3-control.py build/qemu/qemu-system-aarch64 rk3539`
-also passes host-driven SET_ADDRESS, descriptors, configuration, control OUT,
-bulk IN/OUT, short packets and stall. That test uses the opt-in
-`dwc3-test-host=on` synthetic external xHCI peer at `0xfb000000`, not a
-physical RK3539 host controller. The existing RK3588 variants also pass.
+`make test-rk3539-usbip` checks host-driven enumeration, control and bulk
+transfers with the rig guest. `make test-rk-dwc3` covers attach, detach and
+reset on both machines. The former synthetic xHCI peer was removed;
+the legacy test harnesses are preserved in `experiments/legacy-dwc3-xhci/`.
 The device-mode core is the same experimental model as RK3588; this is not
 yet an RK3539 Maskrom USB boot. The synthetic eMMC ROM has no inherited USB
 session, and physical RK3539 ROM addresses and configuration remain

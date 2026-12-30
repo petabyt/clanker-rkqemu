@@ -43,7 +43,7 @@
 #include "hw/core/qdev-properties.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
-#include "rk3588-i2c.h"
+#include "i2c.h"
 #include "rk3588-i2chid.h"
 
 #define RK_I2C_REG_WINDOW  0x1000

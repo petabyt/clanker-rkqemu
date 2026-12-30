@@ -6,7 +6,7 @@
 
 /*
  * Register-file stubs for the RK3588 blocks the ./rk firmware pokes
- * (CRU/PMU/IOC/GRF/SGRF/GPIO/PWM/VOP2/eDP...).  See rk3588-stubs.c for
+ * (CRU/PMU/IOC/GRF/SGRF/GPIO/PWM/VOP2/eDP...).  See rk35xx-stubs.c for
  * the read/write semantics each class needs.
  */
 void rk3588_create_stub_regions(MemoryRegion *sysmem, DeviceState *gic);

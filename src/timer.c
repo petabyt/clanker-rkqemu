@@ -1,5 +1,5 @@
 /*
- * Rockchip rk3288-style timer, see rk3588-timer.h for the layout.
+ * Rockchip rk3288-style timer, see timer.h for the layout.
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -8,7 +8,7 @@
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
 #include "hw/core/qdev-properties.h"
-#include "rk3588-timer.h"
+#include "timer.h"
 
 #define RK3588_TIMER_REGS 0x20
 

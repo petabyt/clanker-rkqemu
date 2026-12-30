@@ -2,8 +2,8 @@
 #define RK3588_DISPLAY_H
 
 #include "hw/core/boards.h"
-#include "rk3588-iommu.h"
-#include "rk3588-vop2.h"
+#include "iommu.h"
+#include "vop2.h"
 
 #define TYPE_RK3588_DISPLAY "rk3588-display"
 

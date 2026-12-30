@@ -53,6 +53,15 @@ void snapshot_main(void)
         hex(value);
         put('\n');
     }
+#ifdef SNAPSHOT_FB_CRC
+    const volatile uint32_t *check = (void *)(uintptr_t)0x03000000u;
+    const unsigned slots[] = { 3, 5, 6 };
+    for (unsigned i = 0; i < 3; i++) {
+        text("fbcrc"); put('0' + i); put('='); hex(check[slots[i]]); put('\n');
+    }
+    text("hdmi-mon0="); hex(*(volatile uint32_t *)(uintptr_t)0xfdb00884u); put('\n');
+    text("hdmi-mon1="); hex(*(volatile uint32_t *)(uintptr_t)0xfdb00888u); put('\n');
+#endif
     text("VENDOR-SNAPSHOT-END\n");
 #ifdef DIRECT_EL3_CONSOLE
     const volatile uint32_t *length = (void *)(uintptr_t)0x12000000u;

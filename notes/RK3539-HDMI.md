@@ -116,7 +116,103 @@ selection, and HDMI timing match. Bit 2 is in the CSC-mode field, not the
 RGB-to-YUV enable bit; this difference alone does not establish causality.
 Daniel confirmed that the rebuilt control displayed clean green/red. This
 makes matching `ESMART0_CTRL0` in the otherwise unchanged enable-last `rk`
-variant a controlled follow-up; that variant has not been run.
+variant a controlled follow-up.
+
+That variant passed QEMU and returned a complete hardware snapshot with
+`ESMART0_CTRL0=0`. The picture was still garbled: red chunks on the left,
+black alongside them, and descending red/green lines over most of the screen.
+The expanded snapshots now match except for a live VP0 status sample. This
+rules out the observed CTRL0 difference as a sufficient fix. The native
+window routine still differs in its write sequence, uses U-Boot's register
+backup, and programs window delay and scaler-related registers outside the
+snapshot. Compare those ordered writes before choosing another hardware fix.
+
+The ordered QEMU VOP2 traces of those exact two bundles differ only inside
+the ESmart0 setup block. Both finish with the same window enable, and the
+subsequent mixer, VP0 commit and standby-exit writes match in order and
+value. Native U-Boot writes VP routing (`+0x18f4`), window delay (`+0x18f8`),
+scaler de-ringing parameters/control (`+0x1044`/`+0x1040`), and AXI port
+selection (`+0x1808`); the `rk` hook skips those writes. The native path also
+programs the scaler before the framebuffer geometry and stages it through
+masked writes; `rk` clears the scaler, writes temporary destination geometry,
+then writes final geometry and scale. The trace narrows the comparison but
+does not show which difference causes physical corruption. The next grouped
+test is to retain native window setup (routing, delay, scaler and AXI) and
+replace only the framebuffer address, pitch and geometry writes with `rk`.
+
+The geometry-only bundle passed QEMU's ordered-write check and returned a
+complete physical USB snapshot. Daniel reported that the picture looked
+good. This validates the `rk` framebuffer address, pitch and geometry
+writes with native U-Boot window setup. It narrows the plane corruption to
+the remaining setup differences, without proving a specific register is
+responsible or that standalone `rk` HDMI is fixed.
+
+The grouped `rk` port of native ESmart0 setup subsequently passed QEMU's
+ordered-write comparison against the native control (except the separately
+validated geometry write ordering), returned a complete hardware USB
+snapshot, and Daniel reported a good picture. This port is currently
+diagnostic-only: the U-Boot hybrid provides the VOP register shadow, global
+VOP initialization, mixer, clocks and VP0 commit. The standalone path has
+not yet adopted or tested it.
+
+The full-`rk` hybrid-sequence follow-up adapts the native ESmart0 port for
+unscaled 1920x1080 and initializes its own shadow from the relevant MMIO
+registers. The first QEMU attempt stopped after the framebuffer writes;
+disassembly showed a compiler-combined unaligned 64-bit shadow store.
+Changing the shadow to volatile 32-bit accesses eliminated the QEMU hang.
+The corrected candidate passed the full QEMU gate (unscaled plane writes,
+red/green screenshot, USB and emulated recovery), and its hardware run
+returned a complete USB snapshot with 1920x1080 source and destination.
+Daniel reported a black screen. This remains a diagnostic build, with U-Boot
+display disabled before the separate EL3 `rk` payload: the successful hybrid
+plane port was not sufficient to make the complete `rk` path visible.
+Compared with the visible hybrid snapshot, VP0 DSP_CTRL, several clock/status
+readbacks, the framebuffer address and the unscaled source geometry differ;
+those differences do not establish a cause. Earlier stock U-Boot separately
+proved unscaled 1080p output can work. Do not infer a fix from a single bit.
+
+Follow-up: QEMU traces of the visible hybrid and black full-`rk` candidate
+showed that the latter omitted a substantial group of BSP global/VP0 writes.
+The fixed-1080p `RK3539_HDMI_NATIVE_GLOBAL_DIAG` variant replays the QEMU
+control's captured global configuration as a diagnostic, not a general
+register implementation. Its full-`rk` bundle passed the existing QEMU
+gate and delivered a complete physical USB snapshot. Physical VP0 CRC for
+green/black/green was `2bb1cdcb / 5eac77d4 / 2bb1cdcb`; HDMI input monitor
+was `002c0058 / 01180094`. These observations indicate a repeatable
+pattern-dependent VP0 CRC and expected input timing, not a verified TMDS
+signal at the sink. Daniel confirmed that the display showed good color
+bars. This establishes visible output for this exact grouped diagnostic full
+`rk` EL3 display payload, not yet a general-purpose driver or proof of which
+global write caused the earlier black screen. The path still enters the
+separately linked `rk` payload after display-disabled U-Boot and uses the
+fixed-1080p captured global sequence; it is not a standalone cold-boot test.
+
+Normal-board integration constraint: `rk3539-tv-stick.elf` places its
+post-DDR entry, resident OTG code and other `.early` text in the 0x2000-byte
+DDR workspace gap at `0xfafdfb90`; the existing image measured 7536 bytes
+there, leaving 656 bytes. The working EL3 HDMI diagnostic payload is 8144
+bytes by itself (and also has a separate DRAM shadow). It cannot simply be
+linked into that SRAM gap. The normal `tv-stick.c` proceeds into the OTG
+loop, and the demonstrated arbitrary-address transfer/execution extensions in
+`otg.c` are gated to the separate diagnostic rig; do not describe the rig
+as the normal boot path. A standalone test needs a safe post-DDR DRAM
+component placement/loading contract while retaining normal USB, direct
+print, temperature handling, and host-requested MaskROM recovery. No such
+integration or standalone hardware result is established by this experiment.
+
+On Daniel's suggestion, the next test uses the existing `rk` post-DDR USB
+rig to load the exact 8144-byte HDMI diagnostic into DRAM at `0x11000000`
+and jump directly to it at EL3. No U-Boot or separate security-stage payload
+is loaded or executed; the `rk` HDMI payload itself still performs the
+captured 41-write security setup. QEMU passed the exact direct path, scanout,
+USB/emulated recovery and checked storage-MMIO gates. On hardware DDR returned,
+the payload was fully read back, and USB delivered a complete snapshot with
+green/black/green CRC `2bb1cdcb / 5eac77d4 / 2bb1cdcb` and HDMI input timing
+`002c0058 / 01180094`. Daniel confirmed visible color bars. Thus the tested
+path needs no U-Boot initialization for HDMI, although it still uses the
+stock DDR blob, the `rk` USB diagnostic rig, and the payload's captured
+security setup. This is a USB-loaded DRAM diagnostic, not the normal board's
+autonomous cold boot or a generalized VOP driver.
 
 ## rk with working hybrid PHY routines and VP0/PLL order: physical black
 

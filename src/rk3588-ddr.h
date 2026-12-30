@@ -6,7 +6,7 @@
 /*
  * DDR training-blob register models for the RK3588 TPL (see
  * src/rk3588-ddr.c).  Read/write hooks are plugged into the stub regions
- * defined in rk3588-stubs.c.
+ * defined in rk35xx-stubs.c.
  */
 
 /* ddr-probe block, base 0xf7000000: MR port and training status polls. */

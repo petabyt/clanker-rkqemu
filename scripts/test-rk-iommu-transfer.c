@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../src/rk3588-iommu-walk.h"
+#include "../src/iommu-walk.h"
 
 struct memory {
     uint32_t dte, pte[2];

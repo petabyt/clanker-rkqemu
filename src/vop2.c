@@ -28,8 +28,8 @@
 #include "hw/core/qdev-properties.h"
 #include "qemu/timer.h"
 #include "qemu/module.h"
-#include "rk3588-vop2.h"
-#include "rk3588-display.h"
+#include "vop2.h"
+#include "display.h"
 
 /* Include the BPP palette aperture at 0x6000-0x63ff. */
 #define VOP2_REG_WINDOW   0x6400

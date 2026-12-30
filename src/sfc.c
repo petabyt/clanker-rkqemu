@@ -6,7 +6,7 @@
 #include "hw/ssi/ssi.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
-#include "rk3588-sfc.h"
+#include "sfc.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(RK3588SFC, RK3588_SFC)
 

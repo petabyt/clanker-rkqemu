@@ -28,7 +28,7 @@
 #include "hw/core/irq.h"
 #include "chardev/char-fe.h"
 #include "qemu/module.h"
-#include "rk3588-hdmi.h"
+#include "hdmi.h"
 
 #define HDMI_REG_WINDOW   0x20000
 /* Highest offset the driver's regmap allows (EARCRX_1_INT_FORCE). */

@@ -38,8 +38,8 @@
 #include "system/address-spaces.h"
 #include "qemu/error-report.h"
 #include "qemu/module.h"
-#include "rk3588-iommu.h"
-#include "rk3588-iommu-walk.h"
+#include "iommu.h"
+#include "iommu-walk.h"
 
 #define RK_MMU_DTE_ADDR    0x00
 #define RK_MMU_STATUS      0x04

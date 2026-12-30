@@ -1,5 +1,5 @@
 /*
- * Rockchip IOMMU behavioral window model (see rk3588-iommu.c).
+ * Rockchip IOMMU behavioral window model (see iommu.c).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

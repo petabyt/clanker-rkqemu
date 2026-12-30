@@ -20,6 +20,8 @@ parser.add_argument('--rk-vop', action='store_true', help='replace VOP programmi
 parser.add_argument('--rk-vop-plane', action='store_true', help='replace only ESmart0 plane programming in the working rk QP/PHY hybrid')
 parser.add_argument('--rk-vop-plane-enable-last', action='store_true', help='plane-only variant with final geometry before enabling ESmart0')
 parser.add_argument('--rk-vop-plane-ctrl0-native', action='store_true', help='match native ESmart0 CTRL0 in the enable-last variant')
+parser.add_argument('--rk-vop-plane-geometry', action='store_true', help='keep native ESmart0 setup and use rk only for the framebuffer geometry writes')
+parser.add_argument('--rk-vop-plane-native-port', action='store_true', help='use rk port of native ESmart0 window setup')
 parser.add_argument('--snapshot-esmart0', action='store_true', help='include ESmart0 pitch and scaler in the USB snapshot')
 parser.add_argument('--rk-qp-clock', action='store_true', help='use rk QP and display-specific clock/reset sequences')
 parser.add_argument('--rk-qp', action='store_true', help='use rk QP sequence with unmodified U-Boot display clocks/resets')
@@ -33,8 +35,18 @@ parser.add_argument('--full-rk-display', action='store_true', help='disable U-Bo
 parser.add_argument('--full-resolution-logo', action='store_true', help='use a native 1920x1080 RAM logo with stock U-Boot display')
 parser.add_argument('--linux-fit', action='store_true', help='experimental BL33: display logo from RAM, then boot the RAM Linux FIT')
 parser.add_argument('--usb-console', action='store_true', help='mirror BL33 console characters through the retained EL3 USB service')
+parser.add_argument('--emmc-probe', action='store_true', help='run a read-only eMMC/GPT probe instead of booting Linux')
+parser.add_argument('--emmc-tiny-boot', action='store_true', help='read tiny-fit from eMMC and boot it after probing')
+parser.add_argument('--emmc-fhs-boot', action='store_true', help='read fhs-fit from eMMC and boot the FHS root filesystem')
+parser.add_argument('--fhs-otg-kernel', action='store_true', help='boot an OTG-staged kernel FIT with the eMMC FHS ramdisk')
+parser.add_argument('--fhs-ram-diagnostic', action='store_true', help='use the OTG FIT ramdisk and mask the graphical server')
+parser.add_argument('--fhs-diagnostic-graphics', action='store_true', help='allow Fiat Lux during the RAM diagnostic')
+parser.add_argument('--fhs-keyboard-delay', action='store_true', help='wait before Linux so OTG can be replaced by a keyboard')
+parser.add_argument('--fhs-ram-firmware', action='store_true', help='load diagnostic firmware from /run/firmware')
 parser.add_argument('--full-rk-vop-coherency', action='store_true', help='group U-Boot-derived rk VOP mixer, matching pattern and framebuffer cache clean')
 parser.add_argument('--full-rk-hybrid-sequence', action='store_true', help='use the working hybrid PHY routines and VP0/PLL sequencing in rk')
+parser.add_argument('--full-rk-native-plane', action='store_true', help='use the hybrid-validated native ESmart0 port in full rk')
+parser.add_argument('--full-rk-native-global', action='store_true', help='test grouped native VOP2 global setup and framebuffer CRC')
 args = parser.parse_args()
 if args.rk_vop_plane_ctrl0_native and not args.rk_vop_plane_enable_last:
     parser.error('--rk-vop-plane-ctrl0-native requires --rk-vop-plane-enable-last')
@@ -42,15 +54,35 @@ if args.rk_vop_plane_enable_last:
     args.rk_vop_plane = True
 if args.usb_console and not args.linux_fit:
     parser.error('--usb-console requires --linux-fit and its BL31 EL3 service')
+if args.emmc_probe and not args.usb_console:
+    parser.error('--emmc-probe requires --usb-console and --linux-fit')
+if args.emmc_tiny_boot and not args.emmc_probe:
+    parser.error('--emmc-tiny-boot requires --emmc-probe')
+if args.emmc_fhs_boot and (not args.emmc_probe or args.emmc_tiny_boot):
+    parser.error('--emmc-fhs-boot requires --emmc-probe and excludes --emmc-tiny-boot')
+if args.fhs_otg_kernel and not args.emmc_fhs_boot:
+    parser.error('--fhs-otg-kernel requires --emmc-fhs-boot')
+if args.fhs_ram_diagnostic and not args.fhs_otg_kernel:
+    parser.error('--fhs-ram-diagnostic requires --fhs-otg-kernel')
+if args.fhs_diagnostic_graphics and not args.fhs_ram_diagnostic:
+    parser.error('--fhs-diagnostic-graphics requires --fhs-ram-diagnostic')
+if args.fhs_keyboard_delay and not args.fhs_ram_diagnostic:
+    parser.error('--fhs-keyboard-delay requires --fhs-ram-diagnostic')
+if args.fhs_ram_firmware and not args.fhs_ram_diagnostic:
+    parser.error('--fhs-ram-firmware requires --fhs-ram-diagnostic')
 if args.linux_fit and (args.full_rk_display or args.rk_phy or args.rk_qp or args.rk_qp_clock or args.skip_soc_id or args.omit_qp_hdcp_writes or args.rk_vop or args.full_resolution_logo):
     parser.error('--linux-fit requires the unmodified 640x360 source U-Boot display path')
-if args.rk_vop and args.rk_vop_plane:
-    parser.error('--rk-vop and --rk-vop-plane are mutually exclusive')
-if (args.rk_vop or args.rk_vop_plane) and not (args.rk_phy and args.rk_qp and args.rk_qp_hdcp and
+if sum((args.rk_vop, args.rk_vop_plane, args.rk_vop_plane_geometry, args.rk_vop_plane_native_port)) > 1:
+    parser.error('rk VOP substitution variants are mutually exclusive')
+if (args.rk_vop or args.rk_vop_plane or args.rk_vop_plane_geometry or args.rk_vop_plane_native_port) and not (args.rk_phy and args.rk_qp and args.rk_qp_hdcp and
                         not (args.full_resolution_logo or args.skip_soc_id)):
     parser.error('rk VOP options require the working QP/PHY hybrid and its 640x360 logo')
 if args.full_rk_hybrid_sequence and not args.full_rk_display:
     parser.error('--full-rk-hybrid-sequence requires --full-rk-display')
+if args.full_rk_native_plane and not args.full_rk_hybrid_sequence:
+    parser.error('--full-rk-native-plane requires --full-rk-hybrid-sequence')
+if args.full_rk_native_global and not args.full_rk_native_plane:
+    parser.error('--full-rk-native-global requires --full-rk-native-plane')
 if args.full_rk_vop_coherency and not args.full_rk_display:
     parser.error('--full-rk-vop-coherency requires --full-rk-display')
 if args.full_resolution_logo and (args.full_rk_display or args.rk_qp or args.rk_qp_clock or args.rk_phy or args.skip_soc_id or args.omit_qp_hdcp_writes):
@@ -191,7 +223,7 @@ void puts(const char *s)
         replace(path,
                 'inno_hdmi_phy_rk3528_pre_pll_update(struct inno_hdmi_phy *inno,\n\t\t\t\t    const struct pre_pll_config *cfg)\n{',
                 'inno_hdmi_phy_rk3528_pre_pll_update(struct inno_hdmi_phy *inno,\n\t\t\t\t    const struct pre_pll_config *cfg)\n{\n\treturn rk_diag_phy_start(inno, cfg);')
-    if args.rk_vop or args.rk_vop_plane:
+    if args.rk_vop or args.rk_vop_plane or args.rk_vop_plane_geometry or args.rk_vop_plane_native_port:
         drm = src / 'drivers/video/drm'
         rk = ROOT / 'futo-bootloader/rk/src'
         path = drm / 'rockchip_vop2.c'
@@ -207,17 +239,53 @@ void puts(const char *s)
 #define RK3539_HDMI_STOCK_FB
 #define RK3539_HDMI_VOP_SCALE
 #define RK3539_HDMI_HYBRID_SEQUENCE
-''' + (f'#define RK3539_HDMI_VOP_ENABLE_LAST\n#define RK3539_HDMI_PLANE_CTRL0 {0 if args.rk_vop_plane_ctrl0_native else 4}\n'
+''' + ('#define RK3539_HDMI_NATIVE_PLANE_PORT\n' if args.rk_vop_plane_native_port else '') + (f'#define RK3539_HDMI_VOP_ENABLE_LAST\n#define RK3539_HDMI_PLANE_CTRL0 {0 if args.rk_vop_plane_ctrl0_native else 4}\n'
        if args.rk_vop_plane_enable_last else '') + vop)
         scaler = (rk / 'rk3539/vop2-scale.c').read_text().replace('#include "early.h"',
             '#include <common.h>\n#include <asm/io.h>\n#define rk3539_write32(addr, val) writel((val), (void *)(addr))')
         (drm / 'rk3539-rk-scale.c').write_text(scaler)
         with (drm / 'Makefile').open('a') as makefile:
             makefile.write('\nobj-y += rk3539-rk-vop.o rk3539-rk-scale.o\n')
-    if args.rk_vop_plane:
+    if args.rk_vop_plane or args.rk_vop_plane_geometry or args.rk_vop_plane_native_port:
         replace(path, 'static int vop2_set_smart_win(struct display_state *state, struct vop2_win_data *win)',
                 '#define RK_DIAG_VOP_PLANE_ONLY\n#include "rk3539-uboot-rk-vop.inc"\n\n'
                 'static int vop2_set_smart_win(struct display_state *state, struct vop2_win_data *win)')
+    if args.rk_vop_plane_native_port:
+        replace(path, '#define RK_DIAG_VOP_PLANE_ONLY\n#include "rk3539-uboot-rk-vop.inc"',
+                '#define RK_DIAG_VOP_PLANE_ONLY\n#define RK3539_HDMI_NATIVE_PLANE_PORT\n#include "rk3539-uboot-rk-vop.inc"')
+        replace(path, '\tif (vop2_is_mirror_win(win)) {', '''\tif (rk_diag_vop_selected(state) && win->phys_id == ROCKCHIP_VOP2_ESMART0) {
+		if (cstate->splice_mode || !rk_diag_vop_mode_ok(state) || rk_diag_vop_check_plane(state))
+			return -EINVAL;
+		rk3539_vop2_native_plane((uintptr_t)vop2->regs, vop2->regsbak, cstate->dma_addr, true);
+		printf("rk ESmart0 plane programmed (native port)\\n");
+		return 0;
+	}
+	if (vop2_is_mirror_win(win)) {''')
+    if args.rk_vop_plane_geometry:
+        replace(path, '''\tvop2_writel(vop2, RK3568_ESMART0_REGION0_VIR + win_offset, xvir);
+	vop2_writel(vop2, RK3568_ESMART0_REGION0_YRGB_MST + win_offset,
+		    cstate->dma_addr + splice_yrgb_offset);
+
+	vop2_writel(vop2, RK3568_ESMART0_REGION0_ACT_INFO + win_offset,
+		    act_info);
+	vop2_writel(vop2, RK3568_ESMART0_REGION0_DSP_INFO + win_offset,
+		    dsp_info);
+	vop2_writel(vop2, RK3568_ESMART0_REGION0_DSP_ST + win_offset, dsp_st);''', '''\tif (rk_diag_vop_selected(state) && win->phys_id == ROCKCHIP_VOP2_ESMART0) {
+		if (cstate->splice_mode || !rk_diag_vop_mode_ok(state) ||
+		    rk_diag_vop_check_plane(state))
+			return -EINVAL;
+		rk3539_vop2_primary_geometry((uintptr_t)vop2->regs, cstate->dma_addr,
+					     xvir, act_info, dsp_info, dsp_st);
+		printf("rk ESmart0 plane programmed (geometry only)\\n");
+	} else {
+		vop2_writel(vop2, RK3568_ESMART0_REGION0_VIR + win_offset, xvir);
+		vop2_writel(vop2, RK3568_ESMART0_REGION0_YRGB_MST + win_offset,
+			    cstate->dma_addr + splice_yrgb_offset);
+		vop2_writel(vop2, RK3568_ESMART0_REGION0_ACT_INFO + win_offset, act_info);
+		vop2_writel(vop2, RK3568_ESMART0_REGION0_DSP_INFO + win_offset, dsp_info);
+		vop2_writel(vop2, RK3568_ESMART0_REGION0_DSP_ST + win_offset, dsp_st);
+	}''')
+    if args.rk_vop_plane:
         replace(path, '\tif (vop2_is_mirror_win(win)) {', '''\tif (rk_diag_vop_selected(state) && win->phys_id == ROCKCHIP_VOP2_ESMART0) {
 		if (cstate->splice_mode || !rk_diag_vop_mode_ok(state) ||
 		    rk_diag_vop_check_plane(state))
@@ -312,6 +380,38 @@ void puts(const char *s)
             'struct blk_desc *plat_bootdev(void)\n{\n#ifdef CONFIG_RK3539_RAM_LOGO_DIAG\n\treturn NULL;\n#endif')
     bootcmd = ('setenv devtype; setenv bootargs rdinit=/init initramfs_async=0 maxcpus=1 cpuidle.off=1 clk_ignore_unused earlycon=uart8250,mmio32,0xfdc50000 console=ttyS0,115200 mem=1008M; bootm 10000000'
                if args.linux_fit else 'go 11000000')
+    if args.emmc_probe:
+        bootcmd = 'echo EMMC_PROBE_BEGIN; mmc list; mmc dev 0; mmc info; part list mmc 0; echo EMMC_PROBE_END'
+    if args.emmc_tiny_boot:
+        bootcmd = ('echo EMMC_TINY_BEGIN; mmc list; mmc dev 0 && part start mmc 0 tiny-fit l && '
+                   'part size mmc 0 tiny-fit n && mmc read 10000000 ${l} ${n} && '
+                   'echo EMMC_TINY_LOADED && setenv devtype && '
+                   'setenv bootargs rdinit=/init initramfs_async=0 maxcpus=1 cpuidle.off=1 clk_ignore_unused earlycon=uart8250,mmio32,0xfdc50000 console=ttyS0,115200 mem=1008M && '
+                   'bootm 10000000; echo EMMC_TINY_FAILED')
+    if args.emmc_fhs_boot:
+        # The exact diagnostic FIT is 118,613,092 bytes. The caller must stage
+        # a trusted, aligned DTB with resident-service reservations at
+        # 0x1e000000. Its FDT must not be expanded in-place inside the FIT.
+        bootcmd = ('echo EMMC_FHS_BEGIN; mmc list; mmc dev 0 && part start mmc 0 fhs-fit l && '
+                   'mmc read 10000000 ${l} 40000 && '
+                   'echo EMMC_FHS_LOADED && setenv devtype && '
+                   'setenv bootargs root=LABEL=fhs-root rootwait rw console=tty0 console=ttyS0,115200 earlycon=uart8250,mmio32,0xfdc50000 maxcpus=1 cpuidle.off=1 clk_ignore_unused mem=1008M systemd.mask=bootloader-update.service && '
+                   'bootm 10000000 10000000:ramdisk 1e000000; echo EMMC_FHS_FAILED')
+        if args.fhs_otg_kernel:
+            bootcmd = bootcmd.replace('bootm 10000000 10000000:ramdisk',
+                                      'bootm 24000000:kernel 10000000:ramdisk')
+        if args.fhs_ram_diagnostic:
+            if not args.fhs_diagnostic_graphics:
+                bootcmd = bootcmd.replace('systemd.mask=bootloader-update.service',
+                                          'systemd.mask=bootloader-update.service systemd.mask=fiatlux-server.service')
+            bootcmd = bootcmd.replace('24000000:kernel 10000000:ramdisk',
+                                      '24000000:kernel 24000000:ramdisk')
+        if args.fhs_keyboard_delay:
+            bootcmd = bootcmd.replace('&& bootm 24000000:kernel',
+                                      '&& echo CONNECT_KEYBOARD_NOW && sleep 90 && bootm 24000000:kernel')
+        if args.fhs_ram_firmware:
+            bootcmd = bootcmd.replace('systemd.mask=bootloader-update.service',
+                                      'firmware_class.path=/run/firmware systemd.mask=bootloader-update.service')
     replace(src / 'include/configs/rockchip-common.h', '#endif /* _ROCKCHIP_COMMON_H_ */',
             '#ifdef CONFIG_RK3539_RAM_LOGO_DIAG\n#undef CONFIG_BOOTCOMMAND\n#define CONFIG_BOOTCOMMAND "' + bootcmd + '"\n#endif\n\n#endif /* _ROCKCHIP_COMMON_H_ */')
     make = ['make', '-C', src, f'O={out}', 'CROSS_COMPILE=aarch64-linux-gnu-']
@@ -322,9 +422,14 @@ void puts(const char *s)
                'OPTEE_LIB', 'AVB_VERIFY', 'LIBAVB', 'LIBAVB_AB', 'LIBAVB_ATX',
                'LIBAVB_USER', 'ANDROID_AB', 'ANDROID_BOOT_IMAGE', 'ANDROID_DTBO_SUPPORT',
                'ANDROID_BOOT_IMAGE_HASH', 'CMD_BOOT_ANDROID')
+    if args.emmc_probe:
+        disable = tuple(x for x in disable if x not in ('CMD_MMC', 'MMC', 'DM_MMC'))
     config = [src / 'scripts/config', '--file', out / '.config']
     for option in disable:
         config += ['--disable', option]
+    if args.emmc_probe:
+        for option in ('MMC', 'DM_MMC', 'CMD_MMC', 'MMC_SDHCI', 'MMC_SDHCI_ROCKCHIP', 'EFI_PARTITION', 'CMD_PART'):
+            config += ['--enable', option]
     config += ['--enable', 'ENV_IS_NOWHERE', '--set-val', 'BOOTDELAY', '0',
                '--enable', 'USE_BOOTCOMMAND', '--set-str', 'BOOTCOMMAND', bootcmd]
     run(*config)
@@ -336,11 +441,13 @@ void puts(const char *s)
     for node in ('/soc/mmc@fde10000', '/soc/mmc@fde00000', '/soc/mmc@fdd00000',
                  '/soc/mmc@fdd10000', '/soc/spi@fde20000', '/soc/nand-controller@fde30000',
                  '/soc/usb@fc000000', '/firmware/scmi', '/firmware/optee'):
+        if args.emmc_probe and node == '/soc/mmc@fde10000':
+            continue
         run('fdtput', '-t', 's', dtb, node, 'status', 'disabled')
     run('python3', ROOT / 'scripts/build-rk3539-vendor-display-bundle.py',
         '--direct-el3-stock-security', '--rig-elf', args.rig_elf, '--output', args.output,
          *(['--full-resolution-logo'] if args.full_resolution_logo else []),
-         *(['--snapshot-esmart0'] if args.snapshot_esmart0 or args.rk_vop_plane_enable_last else []))
+         *(['--snapshot-esmart0'] if args.snapshot_esmart0 or args.rk_vop_plane_enable_last or args.rk_vop_plane_geometry or args.rk_vop_plane_native_port else []))
     if args.full_rk_display:
         rk = ROOT / 'futo-bootloader/rk'
         flags = ['-Os', '-ffreestanding', '-fno-stack-protector', '-fno-pie',
@@ -360,6 +467,12 @@ void puts(const char *s)
         ]
         if args.full_rk_hybrid_sequence:
             sources[6][1].append('-DRK3539_HDMI_HYBRID_SEQUENCE')
+        if args.full_rk_native_plane:
+            sources[6][1].append('-DRK3539_HDMI_NATIVE_PLANE_PORT')
+        if args.full_rk_native_global:
+            sources[1][1].append('-DSNAPSHOT_FB_CRC')
+            sources[2][1].extend(['-DRK3539_HDMI_FB_CRC', '-DRK3539_HDMI_FB_CRC_RESTORE'])
+            sources[6][1].append('-DRK3539_HDMI_NATIVE_GLOBAL_DIAG')
         if args.full_rk_vop_coherency:
             sources[2][1].extend(['-DRK3539_HDMI_COMPARE_GREEN_RED', '-DRK3539_HDMI_CLEAN_FRAMEBUFFER'])
             sources[6][1].append('-DRK3539_HDMI_VOP_MIXER')

@@ -40,8 +40,8 @@
 #include "system/address-spaces.h"
 #include "system/reset.h"
 #include "system/runstate.h"
-#include "rk3588-stubs.h"
-#include "rk3588-dwmshc.h"
+#include "rk35xx-stubs.h"
+#include "dw-mshc.h"
 #include "rk3588-crypto.h"
 #include "rk3588-ddr.h"
 
@@ -1258,7 +1258,7 @@ static uint64_t rk_stub_usbdp_read(uint32_t stored, hwaddr off)
 /*
  * GPIO0 EXT_PORTA: input pins read back 0 from the stub backing store.
  * PA4 is the SD-card-detect input (active low, RkSdmmcGetCardPresenceState).
- * It is driven from the real SD slot (rk3588-dwmshc.c): high when no card
+ * It is driven from the real SD slot (dw-mshc.c): high when no card
  * is attached, so the P7 firmware path without -drive if=sd is unchanged;
  * low (card present) when a card is attached.
  */
@@ -1859,8 +1859,8 @@ static const RkStubBlock rk_stub_blocks[] = {
        (incl. DLL at 0x800..0x844) sit in the first page. */
     { .name = "sdhci", .base = 0xfe2b0000, .size = 0x1000,
       .read_hook = rk_stub_sdhci_read },
-    /* SD card slot (sdmmc@fe2c0000): real dw-mshc model, rk3588-dwmshc.c */
-    /* eMMC dwcmshc SDHCI (sdhci@fe2e0000): real model, rk3588-sdhci.c
+    /* SD card slot (sdmmc@fe2c0000): real dw-mshc model, dw-mshc.c */
+    /* eMMC dwcmshc SDHCI (sdhci@fe2e0000): real model, sdhci.c
        (P7's plain-storage stub here shadowed the device — stubs are
        mapped after the devices, so any block at the same address wins). */
     /* DesignWare EQOS MACs (GmacPlatformDxe MDIO polling + platform
@@ -1870,7 +1870,7 @@ static const RkStubBlock rk_stub_blocks[] = {
     { .name = "gmac1", .base = 0xfe1c0000, .size = 0x2000,
       .read_hook = rk_stub_gmac_read },
     /* RK I2C controllers (i2c0..i2c8) are now real behavioural rk3x
-       devices (rk3588-i2c.c, B5 perf.md) mapped at their DTB bases with
+       devices (i2c.c, B5 perf.md) mapped at their DTB bases with
        GIC SPI wiring — the passive storage stubs are gone so the Linux
        driver's interrupt handshake completes (and absent addresses NACK
        to a fast -ENXIO instead of -ETIMEDOUT). */
@@ -1892,7 +1892,7 @@ static const RkStubBlock rk_stub_blocks[] = {
     { .name = "pwm1", .base = 0xfebd0000, .size = 0x1000 },
     { .name = "pwm2", .base = 0xfebe0000, .size = 0x1000 },
     { .name = "pwm3", .base = 0xfebf0000, .size = 0x1000 },
-    /* HDMI0 TX (hdmi@fde80000): real dw-hdmi-qp model, rk3588-hdmi.c */
+    /* HDMI0 TX (hdmi@fde80000): real dw-hdmi-qp model, hdmi.c */
     /* DW DisplayPort: v1.1's dw_dp_connector_detect() returns -ENODEV
        (TODO stub), so only dw_dp_init/aux_init/hpd_init RMW accesses
        happen; no AUX transactions are ever issued. */
@@ -1921,7 +1921,7 @@ static const RkStubBlock rk_stub_blocks[] = {
     /* ohci1 (0xfc8c0000) stub REMOVED for the same reason: rk3588-
        create_usb() now instantiates a second sysbus OHCI there (empty
        root hub, SPI 219 = the DT interrupt of usb@fc8c0000). */
-    /* VOP2 (vop@fdd90000): real model, rk3588-vop2.c; gamma-LUT
+    /* VOP2 (vop@fdd90000): real model, vop2.c; gamma-LUT
        window (reg "gamma-lut" 0xfdd95000/0x1000) is plain storage —
        written only when userspace installs a LUT. */
     { .name = "vop2-gamma", .base = 0xfdd95000, .size = 0x1000 },
@@ -1999,7 +1999,7 @@ static const RkStubBlock rk_stub_blocks[] = {
     { .name = "gpu", .base = 0xfb000000, .size = 0x200000 },
     /*
      * NPU / video-codec / rkvdec: the rockchip IOMMU behavioral model
-     * (rk3588-iommu.c, B2) is mapped at the iommu@ bases with overlap
+     * (iommu.c, B2) is mapped at the iommu@ bases with overlap
      * priority 1 and wins those sub-ranges; these plain stubs cover the
      * surrounding device MMIO so probes fail gracefully.
      */

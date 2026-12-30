@@ -4,7 +4,7 @@
 #include "ui/input.h"
 #include "ui/console.h"
 #include "rk3588-i2chid.h"
-#include "rk3588-stubs.h"
+#include "rk35xx-stubs.h"
 
 /* ---------------------------------------------------------------------
  * HID descriptor — EXACT layout of this kernel's struct i2c_hid_desc

@@ -12,11 +12,14 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--bl31', type=Path, required=True)
 parser.add_argument('--output', type=Path, required=True)
 parser.add_argument('--retain-gadget', type=Path, help='QEMU-only rig ELF, for direct resident gadget calls')
+parser.add_argument('--rig-split-mapping', action='store_true', help='map rig text fafe4000..fafe9fff RX and state fafea000..fafecfff RW; verify ELF layout first')
 parser.add_argument('--quiet-recovery', action='store_true', help='poll USB without enqueuing a recovery banner')
 parser.add_argument('--serror-uart-diag', action='store_true', help='print pending-SError entry registers before the vendor handler')
 parser.add_argument('--recovery-uart-check', action='store_true', help='print a UART marker on explicit recovery SMC')
 parser.add_argument('--serror-recovery', action='store_true', help='route only non-secure recovery SMC past pending-SError handling')
 args = parser.parse_args()
+if args.rig_split_mapping and not args.retain_gadget:
+    parser.error('--rig-split-mapping requires --retain-gadget')
 if args.recovery_uart_check and not (args.serror_uart_diag and args.retain_gadget):
     parser.error('--recovery-uart-check requires --serror-uart-diag and --retain-gadget')
 if args.serror_recovery and not (args.serror_uart_diag and args.retain_gadget):
@@ -48,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix='rk3539-elf-service-') as temp:
         service_symbols = subprocess.check_output(['aarch64-linux-gnu-nm', '-n', str(elf)], text=True)
         diagnostic = next(int(line.split()[0], 16) for line in service_symbols.splitlines()
                           if line.split()[-1] == 'serror_diagnostic')
-    subprocess.run(['aarch64-linux-gnu-as', '--defsym', f'KEEP_GADGET={int(bool(args.retain_gadget))}', '-o', str(obj), str(root / 'scripts/rk3539-bl31-elf-map.S')], check=True)
+    subprocess.run(['aarch64-linux-gnu-as', '--defsym', f'KEEP_GADGET={int(bool(args.retain_gadget))}', '--defsym', f'RIG_SPLIT_MAPPING={int(args.rig_split_mapping)}', '-o', str(obj), str(root / 'scripts/rk3539-bl31-elf-map.S')], check=True)
     subprocess.run(['aarch64-linux-gnu-ld', '-Ttext', '0x52f84', '--defsym', 'mmap_add_region=0x451cc',
                     '--defsym', 'mmap_add_platform=0x45200', '-o', str(elf), str(obj)], check=True)
     subprocess.run(['aarch64-linux-gnu-objcopy', '-O', 'binary', str(elf), str(binary)], check=True)

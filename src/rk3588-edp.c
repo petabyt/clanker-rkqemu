@@ -98,7 +98,7 @@
 #define DDC_ADDR              0x50
 
 /*
- * Fixed EDID, byte-identical to the proven 1080p block in rk3588-hdmi.c
+ * Fixed EDID, byte-identical to the proven 1080p block in hdmi.c
  * (EDID 1.3 digital, mfg 0x44AD, 1920x1080@60 native/preferred DTD, name
  * "QEMU rk3588", checksum 0xca - sums to 0 mod 256).  Regenerate from
  * that array if in doubt; hand reformatting once corrupted it (plan.md

@@ -7,7 +7,7 @@ Static half (no boot needed):
     `reg` - that is the work list the user asked for: "a dtb with all the
     devices the kernel's rk3588 dtbs have, so we know they are all
     implemented";
-  * parse src/rk3588-stubs.c for the storage/hiword stub windows;
+  * parse src/rk35xx-stubs.c for the storage/hiword stub windows;
   * join against the curated list of real models in src/ (MODELED below);
   * classify each node as model / stub / GAP (unmapped = landmine).
 
@@ -33,7 +33,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELED = [
     ("gic", 0xFE600000, 0x110000),          # rk3588_create_gic (GICD+GICR)
     ("dw-apb-uart0", 0xFD890000, 0x1000),   # rk3588_create_uarts, UART0
-    ("dw-apb-uart2", 0xFEB50000, 0x1000),   #   console, serial_hd(0)
+    *((f"dw-apb-uart{i}", 0xFEB30000 + i * 0x10000, 0x1000)
+      for i in range(1, 10)),              # UART2 console: serial_hd(0)
     ("rk3588-i2c0", 0xFD880000, 0x1000),    # rk3588_create_i2cs
     ("rk3588-i2c1", 0xFEA90000, 0x1000),
     ("rk3588-i2c2", 0xFEAA0000, 0x1000),
@@ -44,6 +45,8 @@ MODELED = [
     ("rk3588-i2c7", 0xFEC90000, 0x1000),
     ("rk3588-i2c8", 0xFECA0000, 0x1000),
     ("rk3588-spi", 0xFEB20000, 0x1000),      # rk3588_create_spis (rk806 PMIC bus)
+    ("platform-ehci0", 0xFC800000, 0x40000), # rk3588_create_usb
+    ("platform-ehci1", 0xFC880000, 0x40000),
     ("sysbus-ohci0", 0xFC840000, 0x40000),  # rk3588_create_usb + usb-kbd
     ("sysbus-ohci1", 0xFC8C0000, 0x40000),  # rk3588_create_usb, empty hub
     ("rk3588-vop2", 0xFDD90000, 0x5600),    # rk3588_create_display_devices
@@ -55,6 +58,7 @@ MODELED = [
     ("pl330-dmac1", 0xFEA30000, 0x1000),
     ("pl330-dmac2", 0xFED10000, 0x1000),
     ("rk3588-dwmshc", 0xFE2C0000, 0x4000),  # rk3588_create_sdmmc (SD slot)
+    ("rk3588-dwmshc-sdio", 0xFE2D0000, 0x4000),
     ("rk3588-sdhci", 0xFE2E0000, 0x10000),  # rk3588_create_emmc (root disk)
     ("virtio-mmio", 0xFB200000, 0x4000),    # rk3588_create_virtio_gpu, vgpu=on
     ("rk3588-iommu", 0xFDAB9000, 0x200),    # rk3588_create_display_devices
@@ -66,8 +70,14 @@ MODELED = [
     ("rk3588-iommu", 0xFDBA4800, 0x200),
     ("rk3588-iommu", 0xFDBA8800, 0x200),
     ("rk3588-iommu", 0xFDBAC800, 0x200),
+    ("rk3588-iommu", 0xFDBB0800, 0x100),
+    ("rk3588-iommu", 0xFDBDF000, 0x80),
+    ("rk3588-iommu", 0xFDBEF000, 0x80),
     ("rk3588-iommu", 0xFDC38700, 0x200),
     ("rk3588-iommu", 0xFDC40700, 0x200),
+    ("rk3588-iommu", 0xFDC48700, 0x80),
+    ("rk3588-iommu", 0xFDCB7F00, 0x100),
+    ("rk3588-iommu", 0xFDCE0800, 0x200),
     ("rk3588-iommu", 0xFDD97E00, 0x200),
     ("rk3588-iommu", 0xFDD97F00, 0x200),
     ("bootrom/sram", 0xFF000000, 0x100000),  # rk3588_init_memory: sram
@@ -175,8 +185,8 @@ def parse_dtb(path):
 
 
 def parse_stub_spans(srcdir):
-    """-> list of (name, base, size) from src/rk3588-stubs.c."""
-    src = open(os.path.join(srcdir, "rk3588-stubs.c")).read()
+    """-> list of (name, base, size) for stubs and unimplemented devices."""
+    src = open(os.path.join(srcdir, "rk35xx-stubs.c")).read()
     spans = []
     for m in re.finditer(
             r'\.name\s*=\s*"([^"]+)"[^}]*?\.base\s*=\s*(0x[0-9a-fA-F]+)'
@@ -184,6 +194,11 @@ def parse_stub_spans(srcdir):
         spans.append((m.group(1), int(m.group(2), 16), int(m.group(3), 16)))
     for m in re.finditer(r'MK_MASK\("([^"]+)",\s*(0x[0-9a-fA-F]+)', src):
         spans.append((m.group(1), int(m.group(2), 16), 0x1000))
+    with open(os.path.join(srcdir, "rk3588.c")) as machine:
+        for name, base, size in re.findall(
+                r'create_unimplemented_device\("([^"]+)",\s*(0x[\da-f]+),\s*(0x[\da-f]+)\)',
+                machine.read(), re.IGNORECASE):
+            spans.append((name, int(base, 16), int(size, 16)))
     return spans
 
 

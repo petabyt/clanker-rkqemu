@@ -32,7 +32,7 @@
  * the "has-touchpad" property is set). */
 void rk_i2chid_setup(DeviceState *dev);
 
-/* Slave accessors used by rk3588-i2c.c.  Both return false to NACK. */
+/* Slave accessors used by i2c.c.  Both return false to NACK. */
 bool rk_i2chid_write(unsigned int reg16, const uint8_t *payload,
                      unsigned int plen);
 bool rk_i2chid_read(unsigned int reg, uint8_t *buf, unsigned int len);
